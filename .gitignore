@@ -1,0 +1,19 @@
+# Rust / Cargo build outputs
+/target/
+**/*.rs.bk
+
+# Packaged release binaries (published via GitHub Releases)
+/dist/
+
+# Logs, temporary & local runtime files
+*.log
+*.tmp
+*.bak
+*.pdb
+*.journal
+
+# IDE / OS metadata
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
