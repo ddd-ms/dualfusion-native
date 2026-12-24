@@ -141,6 +141,29 @@ pub enum OnboardingStep {
 }
 
 impl OnboardingStep {
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::NoAdapter => 0,
+            Self::RadioOff => 1,
+            Self::PairGuideCreatePs => 2,
+            Self::PairedWaitingConnect => 3,
+            Self::ConnectedEngagingFull => 4,
+            Self::FullFeatureReady => 5,
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::NoAdapter,
+            1 => Self::RadioOff,
+            2 => Self::PairGuideCreatePs,
+            3 => Self::PairedWaitingConnect,
+            4 => Self::ConnectedEngagingFull,
+            5 => Self::FullFeatureReady,
+            _ => Self::PairGuideCreatePs,
+        }
+    }
+
     pub const fn step_number(self) -> u8 {
         match self {
             Self::NoAdapter | Self::RadioOff => 0,
@@ -168,7 +191,7 @@ impl OnboardingStep {
             Self::PairGuideCreatePs => "① 拔掉 USB 线并关机  ② 同时长按 Create + PS 键 3 秒至灯条双闪  ③ 点击打开蓝牙设置添加「DualSense Wireless Controller」。",
             Self::PairedWaitingConnect => "Windows 蓝牙列表中已配对 DualSense，轻按手柄 PS 键即可自动回连并进入满血模式。",
             Self::ConnectedEngagingFull => "已检测到 DualSense 蓝牙连接，正在激活 0x31 扩展报告与声学触觉起搏引擎。",
-            Self::FullFeatureReady => "支持高清声学触觉 (0x32)、Opus 扬声器/耳机 (0x36) 与游戏自适应扳机透传。",
+            Self::FullFeatureReady => "支持高清声学触觉 (0x32)、Opus 双帧/单帧音频 (0x39/0x36) 与游戏自适应扳机透传。",
         }
     }
 }

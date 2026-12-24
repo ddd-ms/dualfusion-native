@@ -29,12 +29,13 @@ mod tests {
     };
     use crate::config::AppConfig;
     use crate::dsp::{
-        build_report_32, build_report_33_with_state, build_report_36, demux_usb_pcm_into_rings,
-        downsample_haptics_512_to_32, is_quadraphonic_format, map_host_mic_db_to_pct,
-        map_host_speaker_db_to_pct, resample_512_to_480, try_extract_bt_mic_packet, BiquadState,
-        StereoRingBuffer, DEFAULT_HAPTICS_BUFFER_DEPTH, MIC_SUBPACKET_TAG, MIN_AUDIO_BUFFER_DEPTH,
-        OPUS_INPUT_FRAMES, REPORT32_LOGICAL_LEN, REPORT33_LOGICAL_LEN, REPORT36_LOGICAL_LEN,
-        TICK_INPUT_FRAMES, WINDOWS_BT_OUTPUT_PAD_LEN,
+        build_report_32, build_report_33_with_state, build_report_36, build_report_39,
+        demux_usb_pcm_into_rings, downsample_haptics_512_to_32, is_quadraphonic_format,
+        map_host_mic_db_to_pct, map_host_speaker_db_to_pct, resample_512_to_480,
+        soft_limit_sample, try_extract_bt_mic_packet, BiquadState, StereoRingBuffer,
+        DEFAULT_AUDIO39_BUFFER_DEPTH, DEFAULT_HAPTICS_BUFFER_DEPTH, MIC_SUBPACKET_TAG,
+        MIN_AUDIO_BUFFER_DEPTH, OPUS_INPUT_FRAMES, REPORT32_LOGICAL_LEN, REPORT33_LOGICAL_LEN,
+        REPORT36_LOGICAL_LEN, REPORT39_LOGICAL_LEN, TICK_INPUT_FRAMES, WINDOWS_BT_OUTPUT_PAD_LEN,
     };
     use crate::hid::{instance_id_from_hid_path, is_virtual_bus_id, normalize_device_path};
     use crate::hidhide::{decode_multi_sz, encode_multi_sz, HideChange};
@@ -48,10 +49,20 @@ mod tests {
         TriggerPair, TriggerSetting, TriggerStyle, BT_FULL_REPORT_LEN, CRC_SEED_BT_INPUT,
         CRC_SEED_BT_OUTPUT, USB_INPUT_REPORT_LEN, USB_OUTPUT_REPORT_LEN,
     };
-    use crate::service::ServiceCommand;
+    use crate::service::{
+        build_pipe_sddl_for_sid, current_user_sid_string, decode_snapshot_ipc, encode_snapshot_ipc,
+        EngineHost, EngineRunMode, NamedPipeServer, PipeEngineClient, ServiceCommand,
+    };
     use crate::usbip::{
-        CompositeDeviceIdentity, UsbipHeaderBasic, UsbipOpHeader, OP_REQ_IMPORT, USBIP_CMD_SUBMIT,
-        USBIP_DIR_OUT, USBIP_PROTOCOL_VERSION,
+        CompositeDeviceIdentity, PluginHardwareIoctl, PlugoutHardwareIoctl, UsbipCmdSubmit,
+        UsbipCompositeServer, UsbipHeaderBasic, UsbipIsoPacketDescriptor, UsbipOpHeader,
+        UsbipRetSubmit, DUALSENSE_USB_CONFIG_DESCRIPTOR, DUALSENSE_USB_HID_REPORT_DESCRIPTOR,
+        EP_AUDIO_ISO_OUT, EP_HID_INT_IN, EP_HID_INT_OUT, EP_MIC_ISO_IN,
+        IOCTL_USBIP_VHCI_PLUGIN_HARDWARE, IOCTL_USBIP_VHCI_PLUGIN_HARDWARE_ONCE,
+        IOCTL_USBIP_VHCI_PLUGOUT_HARDWARE, OP_REP_DEVLIST, OP_REP_IMPORT, OP_REQ_DEVLIST,
+        OP_REQ_IMPORT, USBIP_CMD_SUBMIT, USBIP_CMD_UNLINK, USBIP_DIR_IN, USBIP_DIR_OUT,
+        USBIP_HEADER_LEN, USBIP_ISO_DESC_LEN, USBIP_PROTOCOL_VERSION, USBIP_RET_SUBMIT,
+        USBIP_RET_UNLINK, USBIP_ST_NODEV, USBIP_ST_OK, USBIP_USB_DEVICE_WIRE_LEN,
     };
 
     #[test]
@@ -394,7 +405,7 @@ mod tests {
             crc32_with_prefix(CRC_SEED_BT_OUTPUT, &pkt[..REPORT36_LOGICAL_LEN - 4])
         );
 
-        // 0xD4 mic extraction & false-positive guard when gamepad LY == 0xD4
+        // 0xD4 mic extraction (with valid CRC32) & false-positive guard when gamepad LY == 0xD4
         let mut mic_raw = [0u8; 78];
         mic_raw[0] = 0x31;
         mic_raw[1] = 0x10;
@@ -402,9 +413,16 @@ mod tests {
         mic_raw[3] = MIC_SUBPACKET_TAG;
         mic_raw[4] = 0xFF;
         mic_raw[5] = 0xFE;
+        let mic_crc = crc32_with_prefix(CRC_SEED_BT_INPUT, &mic_raw[..74]);
+        mic_raw[74..78].copy_from_slice(&mic_crc.to_le_bytes());
         let extracted = try_extract_bt_mic_packet(&mic_raw).expect("0xD4 packet must extract");
         assert_eq!(extracted.len(), 71);
         assert_eq!(extracted[0], MIC_SUBPACKET_TAG);
+
+        // Corrupt CRC on 0xD4 packet must be rejected
+        let mut mic_corrupt = mic_raw;
+        mic_corrupt[10] ^= 0xFF;
+        assert!(try_extract_bt_mic_packet(&mic_corrupt).is_none());
 
         let mut gp_with_ly_d4 = [0u8; 78];
         gp_with_ly_d4[0] = 0x31;
@@ -412,6 +430,8 @@ mod tests {
         gp_with_ly_d4[3] = MIC_SUBPACKET_TAG;
         gp_with_ly_d4[4] = 0x80;
         gp_with_ly_d4[5] = 0x80;
+        let gp_crc = crc32_with_prefix(CRC_SEED_BT_INPUT, &gp_with_ly_d4[..74]);
+        gp_with_ly_d4[74..78].copy_from_slice(&gp_crc.to_le_bytes());
         assert!(try_extract_bt_mic_packet(&gp_with_ly_d4).is_none());
 
         assert_eq!(map_host_speaker_db_to_pct(0.0), 100);
@@ -424,7 +444,103 @@ mod tests {
     }
 
     #[test]
-    fn high_res_pacer_emits_real_0x31_0x32_0x36_and_decodes_0xd4_mic() {
+    fn dsp_dc_blocker_error_diffusion_soft_knee_and_0x39_dual_frame() {
+        // 1. 1st-order ~6.1 Hz DC blocker rejects constant PCM DC offset over time
+        let dc_pcm = vec![8000i16; TICK_INPUT_FRAMES * 2];
+        let mut out64 = [0u8; 64];
+        let (mut st_l, mut st_r) = (BiquadState::default(), BiquadState::default());
+        for _ in 0..30 {
+            let _ = downsample_haptics_512_to_32(&dc_pcm, &mut out64, 1.0, &mut st_l, &mut st_r);
+        }
+        let residual = out64.iter().map(|&b| (b as i8).unsigned_abs()).max().unwrap();
+        assert!(
+            residual <= 1,
+            "6 Hz DC blocker must suppress constant PCM bias near zero (residual={residual})"
+        );
+
+        // 2. Leaky error diffusion preserves subtle micro-haptics below standard 0.5 LSB rounding floor
+        let (mut md_l, mut md_r) = (BiquadState::default(), BiquadState::default());
+        let mut subtle_nonzero = 0usize;
+        for blk in 0..6 {
+            let mut subtle = vec![0i16; TICK_INPUT_FRAMES * 2];
+            for i in 0..TICK_INPUT_FRAMES {
+                let t = (blk * TICK_INPUT_FRAMES + i) as f64;
+                // Amplitude ~95 => 95/32768 * 127 = 0.368 LSB (<0.5 LSB, would quantize to 0 without error diffusion)
+                let v = ((2.0 * std::f64::consts::PI * 95.0 * t / 48_000.0).sin() * 95.0) as i16;
+                subtle[i * 2] = v;
+                subtle[i * 2 + 1] = v;
+            }
+            let _ = downsample_haptics_512_to_32(&subtle, &mut out64, 1.0, &mut md_l, &mut md_r);
+            subtle_nonzero += out64.iter().filter(|&&b| b != 0).count();
+        }
+        assert!(
+            subtle_nonzero > 4,
+            "Error diffusion must retain subtle sub-LSB micro-haptic textures (nonzero={subtle_nonzero})"
+        );
+
+        // True silence decays error diffusion back to bit-exact zero
+        let zero_pcm = vec![0i16; TICK_INPUT_FRAMES * 2];
+        for _ in 0..8 {
+            let _ = downsample_haptics_512_to_32(&zero_pcm, &mut out64, 1.0, &mut md_l, &mut md_r);
+        }
+        assert!(out64.iter().all(|&b| b == 0), "Silence must settle to bit-exact zero");
+
+        // 3. -3 dBFS (23170) soft-knee limiter is bit-exact transparent below knee & smoothly compresses bursts
+        assert_eq!(soft_limit_sample(0.0), 0);
+        assert_eq!(soft_limit_sample(12_345.0), 12_345);
+        assert_eq!(soft_limit_sample(-23_170.0), -23_170);
+        assert_eq!(soft_limit_sample(23_170.0), 23_170);
+        let lim_mid = soft_limit_sample(32_000.0);
+        let lim_hot = soft_limit_sample(65_000.0);
+        let lim_neg = soft_limit_sample(-65_000.0);
+        assert!(lim_mid > 23_170 && lim_mid < 32_000, "soft-knee should gently compress above -3dBFS ({lim_mid})");
+        assert!(lim_hot > lim_mid && lim_hot < 32_767, "hot peak must stay monotonic and below full-scale ({lim_hot})");
+        assert_eq!(lim_neg, -lim_hot);
+
+        // 4. Official Sony 547-byte 2-frame Report 0x39 builder
+        let mut pkt39 = [0u8; REPORT39_LOGICAL_LEN];
+        let mut seq = 5u8;
+        let mut acnt = 10u8;
+        let hap0 = [0x11u8; 64];
+        let hap1 = [0x22u8; 64];
+        let opus0 = [0xA5u8; 200];
+        let opus1 = [0x5Au8; 200];
+        build_report_39(
+            &mut pkt39,
+            &mut seq,
+            &mut acnt,
+            &hap0,
+            &hap1,
+            &opus0,
+            &opus1,
+            false,
+            true,
+            DEFAULT_AUDIO39_BUFFER_DEPTH,
+        );
+        assert_eq!(pkt39[0], 0x39);
+        assert_eq!(pkt39[1], 0x50);
+        assert_eq!(pkt39[2], 0x91);
+        assert_eq!(pkt39[3], 0x06);
+        assert_eq!(pkt39[4], 0x7F); // bit 7 clear, duplex mic bit 0 set
+        assert_eq!(&pkt39[5..9], &[DEFAULT_AUDIO39_BUFFER_DEPTH; 4]);
+        assert_eq!(pkt39[9], 12); // audio_counter incremented by +2
+        assert_eq!(pkt39[10], 0xD2);
+        assert_eq!(pkt39[11], 0x40);
+        assert_eq!(&pkt39[12..76], &hap0);
+        assert_eq!(&pkt39[76..140], &hap1);
+        assert_eq!(pkt39[140], 0xD3); // speaker 0xC0 | 0x13
+        assert_eq!(pkt39[141], 0xC8);
+        assert_eq!(&pkt39[142..342], &opus0);
+        assert_eq!(&pkt39[342..542], &opus1);
+        assert_eq!(pkt39[542], 0x00);
+        assert_eq!(
+            u32::from_le_bytes(pkt39[543..547].try_into().unwrap()),
+            crc32_with_prefix(CRC_SEED_BT_OUTPUT, &pkt39[..543])
+        );
+    }
+
+    #[test]
+    fn high_res_pacer_emits_real_0x31_0x32_0x36_0x39_and_decodes_0xd4_mic() {
         let timer = HighResTimer::new().expect("Win32 CreateWaitableTimerExW must succeed");
         assert!(timer.arm_relative_ms(1.0));
 
@@ -443,6 +559,7 @@ mod tests {
             }
         }
 
+        // Part A: 0x36 single-frame mode + 0xD4 mic decode
         let captured = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
         let mic_samples = Arc::new(Mutex::new(0usize));
         let pacer = BluetoothPacer::start(
@@ -457,11 +574,11 @@ mod tests {
                 mic_muted: false,
                 allow_bt_mic: true,
                 hidhide_active: true,
+                use_report_39: false,
             },
         )
         .expect("BluetoothPacer must start");
 
-        // Trigger game 0x02 adaptive trigger + haptics + speaker test + 0xD4 mic packet
         let mut game02 = [0u8; 47];
         game02[0] = 0x0C;
         game02[10] = 0x26;
@@ -473,18 +590,50 @@ mod tests {
         std::thread::sleep(Duration::from_millis(160));
         let snap = pacer.snapshot();
         assert!(snap.active);
-        assert!(snap.packets_36 > 0, "speaker test must emit 0x36 Opus+haptics packets");
+        assert!(snap.packets_36 > 0, "speaker test with use_report_39=false must emit 0x36 packets");
         assert_eq!(snap.mic_packets, 1);
         assert_eq!(snap.mic_decoded, 1);
         assert_eq!(*mic_samples.lock().unwrap(), OPUS_INPUT_FRAMES);
 
-        // Verify emitted 0x36 packets have valid CRC32
         let pkts = captured.lock().unwrap();
         let pkt36 = pkts.iter().find(|p| p[0] == 0x36).expect("expected 0x36 packet");
         assert_eq!(pkt36.len(), WINDOWS_BT_OUTPUT_PAD_LEN);
         assert_eq!(
             u32::from_le_bytes(pkt36[REPORT36_LOGICAL_LEN - 4..REPORT36_LOGICAL_LEN].try_into().unwrap()),
             crc32_with_prefix(CRC_SEED_BT_OUTPUT, &pkt36[..REPORT36_LOGICAL_LEN - 4])
+        );
+        drop(pkts);
+        drop(pacer);
+
+        // Part B: 0x39 2-frame batched mode
+        let cap39 = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let pacer39 = BluetoothPacer::start(
+            Box::new(VecSink(Arc::clone(&cap39))),
+            Box::new(MockOpusCodec::new()),
+            Box::new(MockOpusCodec::new()),
+            None,
+            PacerConfig {
+                rumble_pct: 85,
+                speaker_vol: 80,
+                audio_route: BtAudioRoute::Headphone,
+                mic_muted: false,
+                allow_bt_mic: false,
+                hidhide_active: false,
+                use_report_39: true,
+            },
+        )
+        .expect("BluetoothPacer 0x39 must start");
+        pacer39.inject_speaker_test(120);
+        std::thread::sleep(Duration::from_millis(160));
+        let snap39 = pacer39.snapshot();
+        assert!(snap39.packets_39 > 0, "speaker test with use_report_39=true must emit 0x39 packets");
+        let pkts39 = cap39.lock().unwrap();
+        let pkt39 = pkts39.iter().find(|p| p[0] == 0x39).expect("expected 0x39 packet");
+        assert_eq!(pkt39.len(), REPORT39_LOGICAL_LEN);
+        assert_eq!(pkt39[140], 0xD6); // headset route
+        assert_eq!(
+            u32::from_le_bytes(pkt39[543..547].try_into().unwrap()),
+            crc32_with_prefix(CRC_SEED_BT_OUTPUT, &pkt39[..543])
         );
     }
 
@@ -540,7 +689,7 @@ mod tests {
     }
 
     #[test]
-    fn usbip_headers_and_composite_descriptors() {
+    fn usbip_headers_descriptors_and_vhci_ioctl_abi() {
         let op = UsbipOpHeader::new(OP_REQ_IMPORT, 0);
         let raw = op.encode();
         assert_eq!(UsbipOpHeader::decode(&raw), Some(op));
@@ -555,12 +704,519 @@ mod tests {
         };
         assert_eq!(UsbipHeaderBasic::decode(&urb.encode()), Some(urb));
 
+        // DualSense (054C:0CE6) & DualSense Edge (054C:0DF2) 4-interface composite descriptors
         let ds5 = CompositeDeviceIdentity::for_model(ControllerModel::DualSense);
-        let desc = ds5.usb_device_descriptor();
-        assert_eq!(desc[0], 18);
-        assert_eq!(u16::from_le_bytes([desc[8], desc[9]]), 0x054C);
-        assert_eq!(u16::from_le_bytes([desc[10], desc[11]]), 0x0CE6);
+        let desc5 = ds5.usb_device_descriptor();
+        assert_eq!(desc5[0], 18);
+        assert_eq!(u16::from_le_bytes([desc5[8], desc5[9]]), 0x054C);
+        assert_eq!(u16::from_le_bytes([desc5[10], desc5[11]]), 0x0CE6);
         assert_eq!(ds5.num_interfaces, 4);
+        assert_eq!(ds5.usb_configuration_descriptor().len(), 227);
+        assert_eq!(u16::from_le_bytes([DUALSENSE_USB_CONFIG_DESCRIPTOR[2], DUALSENSE_USB_CONFIG_DESCRIPTOR[3]]), 227);
+        assert_eq!(DUALSENSE_USB_CONFIG_DESCRIPTOR[4], 4);
+        assert_eq!(DUALSENSE_USB_HID_REPORT_DESCRIPTOR.len(), 273);
+
+        let dse = CompositeDeviceIdentity::for_model(ControllerModel::DualSenseEdge);
+        let desce = dse.usb_device_descriptor();
+        assert_eq!(u16::from_le_bytes([desce[10], desce[11]]), 0x0DF2);
+        assert_eq!(dse.bus_id, "1-2");
+        assert_eq!(dse.product_string(), "DualSense Edge Wireless Controller");
+
+        // Verify usbip-win2 0.9.8.1 IOCTL codes and exact C struct sizes
+        assert_eq!(IOCTL_USBIP_VHCI_PLUGIN_HARDWARE, 0x0022_E000);
+        assert_eq!(IOCTL_USBIP_VHCI_PLUGOUT_HARDWARE, 0x0022_E004);
+        assert_eq!(IOCTL_USBIP_VHCI_PLUGIN_HARDWARE_ONCE, 0x0022_E018);
+        let plug = PluginHardwareIoctl::new("127.0.0.1", 3240, "1-1", "DFNATIVE0001", true);
+        assert_eq!(plug.size, 1120);
+        assert_eq!(plug.wsk_events, 1);
+        let unplug = PlugoutHardwareIoctl::new(1);
+        assert_eq!(unplug.size, 8);
+    }
+
+    #[test]
+    fn usbip_loopback_tcp_end_to_end_devlist_import_descriptors_hid_and_uac1_iso() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        struct CaptureSink(Arc<Mutex<Vec<Vec<u8>>>>);
+        impl BtOutputSink for CaptureSink {
+            fn write_report(&mut self, data: &[u8]) -> Result<(), String> {
+                self.0.lock().unwrap().push(data.to_vec());
+                Ok(())
+            }
+        }
+
+        let bt_captured = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let pacer = BluetoothPacer::start(
+            Box::new(CaptureSink(Arc::clone(&bt_captured))),
+            Box::new(MockOpusCodec::new()),
+            Box::new(MockOpusCodec::new()),
+            None,
+            PacerConfig {
+                rumble_pct: 90,
+                speaker_vol: -1, // follow host UAC volume!
+                audio_route: BtAudioRoute::Speaker,
+                mic_muted: false,
+                allow_bt_mic: true,
+                hidhide_active: true,
+                use_report_39: true,
+            },
+        )
+        .expect("pacer must start");
+        let pacer_handle = pacer.control_handle();
+
+        let srv = UsbipCompositeServer::start(
+            ControllerModel::DualSense,
+            0,
+            Some(pacer_handle.clone()),
+        )
+        .expect("USB/IP loopback server must bind");
+        let addr = format!("127.0.0.1:{}", srv.port());
+
+        // Helper for submitting an EP0/HID/ISO URB and reading back RET_SUBMIT
+        fn submit_urb(
+            s: &mut TcpStream,
+            cmd: &UsbipCmdSubmit,
+            out_data: &[u8],
+            iso_descs: &[UsbipIsoPacketDescriptor],
+        ) -> (UsbipRetSubmit, Vec<u8>, Vec<UsbipIsoPacketDescriptor>) {
+            s.write_all(&cmd.encode()).unwrap();
+            if cmd.basic.direction == USBIP_DIR_OUT && !out_data.is_empty() {
+                s.write_all(out_data).unwrap();
+            }
+            for d in iso_descs {
+                s.write_all(&d.encode()).unwrap();
+            }
+            s.flush().unwrap();
+
+            let mut hdr = [0u8; USBIP_HEADER_LEN];
+            s.read_exact(&mut hdr).unwrap();
+            let ret = UsbipRetSubmit::decode(&hdr);
+            assert_eq!(ret.basic.command, USBIP_RET_SUBMIT);
+            assert_eq!(ret.basic.seqnum, cmd.basic.seqnum);
+
+            let mut in_data = Vec::new();
+            if cmd.basic.direction == USBIP_DIR_IN && ret.actual_length > 0 {
+                in_data.resize(ret.actual_length as usize, 0);
+                s.read_exact(&mut in_data).unwrap();
+            }
+            let mut ret_iso = Vec::new();
+            if cmd.number_of_packets > 0 {
+                let mut raw = vec![0u8; (cmd.number_of_packets as usize) * USBIP_ISO_DESC_LEN];
+                s.read_exact(&mut raw).unwrap();
+                for chunk in raw.chunks_exact(USBIP_ISO_DESC_LEN) {
+                    ret_iso.push(UsbipIsoPacketDescriptor::decode(chunk).unwrap());
+                }
+            }
+            (ret, in_data, ret_iso)
+        }
+
+        // 1. OP_REQ_DEVLIST -> OP_REP_DEVLIST
+        {
+            let mut c = TcpStream::connect(&addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            c.write_all(&UsbipOpHeader::new(OP_REQ_DEVLIST, 0).encode()).unwrap();
+            let mut rep_hdr = [0u8; 8];
+            c.read_exact(&mut rep_hdr).unwrap();
+            let op = UsbipOpHeader::decode(&rep_hdr).unwrap();
+            assert_eq!(op.code, OP_REP_DEVLIST);
+            assert_eq!(op.status, USBIP_ST_OK);
+
+            let mut ndev = [0u8; 4];
+            c.read_exact(&mut ndev).unwrap();
+            assert_eq!(u32::from_be_bytes(ndev), 1);
+
+            let mut udev = [0u8; USBIP_USB_DEVICE_WIRE_LEN];
+            c.read_exact(&mut udev).unwrap();
+            assert_eq!(u16::from_be_bytes([udev[300], udev[301]]), 0x054C);
+            assert_eq!(u16::from_be_bytes([udev[302], udev[303]]), 0x0CE6);
+            assert_eq!(udev[311], 4); // 4 interfaces
+
+            let mut uif = [0u8; 16];
+            c.read_exact(&mut uif).unwrap();
+            assert_eq!(&uif[0..4], &[0x01, 0x01, 0x00, 0x00]); // MI_00 UAC1 Control
+            assert_eq!(&uif[4..8], &[0x01, 0x02, 0x00, 0x00]); // MI_01 UAC1 Out
+            assert_eq!(&uif[8..12], &[0x01, 0x02, 0x00, 0x00]); // MI_02 UAC1 In
+            assert_eq!(&uif[12..16], &[0x03, 0x00, 0x00, 0x00]); // MI_03 HID
+        }
+
+        // 2. OP_REQ_IMPORT with nonexistent busid -> ST_NODEV
+        {
+            let mut c = TcpStream::connect(&addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            c.write_all(&UsbipOpHeader::new(OP_REQ_IMPORT, 0).encode()).unwrap();
+            let mut bad_busid = [0u8; 32];
+            bad_busid[..3].copy_from_slice(b"9-9");
+            c.write_all(&bad_busid).unwrap();
+            let mut rep_hdr = [0u8; 8];
+            c.read_exact(&mut rep_hdr).unwrap();
+            let op = UsbipOpHeader::decode(&rep_hdr).unwrap();
+            assert_eq!(op.code, OP_REP_IMPORT);
+            assert_eq!(op.status, USBIP_ST_NODEV);
+        }
+
+        // 3. OP_REQ_IMPORT ("1-1") + full USB enumeration + HID IN/OUT + UAC1 EP0 & 4ch ISO OUT/IN + UNLINK
+        let mut c = TcpStream::connect(&addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        c.write_all(&UsbipOpHeader::new(OP_REQ_IMPORT, 0).encode()).unwrap();
+        let mut busid = [0u8; 32];
+        busid[..3].copy_from_slice(b"1-1");
+        c.write_all(&busid).unwrap();
+
+        let mut rep_hdr = [0u8; 8];
+        c.read_exact(&mut rep_hdr).unwrap();
+        let op = UsbipOpHeader::decode(&rep_hdr).unwrap();
+        assert_eq!(op.code, OP_REP_IMPORT);
+        assert_eq!(op.status, USBIP_ST_OK);
+        let mut udev = [0u8; USBIP_USB_DEVICE_WIRE_LEN];
+        c.read_exact(&mut udev).unwrap();
+
+        let devid = srv.identity().devid();
+        let mut seq = 1u32;
+        let mut next_ep0 = |dir: u32, len: i32, setup: [u8; 8]| -> UsbipCmdSubmit {
+            let s = seq;
+            seq += 1;
+            UsbipCmdSubmit {
+                basic: UsbipHeaderBasic {
+                    command: USBIP_CMD_SUBMIT,
+                    seqnum: s,
+                    devid,
+                    direction: dir,
+                    ep: 0,
+                },
+                transfer_flags: 0,
+                transfer_buffer_length: len,
+                start_frame: 0,
+                number_of_packets: -1,
+                interval: 0,
+                setup,
+            }
+        };
+
+        // 3a. GET_DESCRIPTOR (Device, Config, String 2, HID Report 273B)
+        let (ret, dev_d, _) = submit_urb(&mut c, &next_ep0(USBIP_DIR_IN, 18, [0x80, 0x06, 0x00, 0x01, 0, 0, 18, 0]), &[], &[]);
+        assert_eq!(ret.status, 0);
+        assert_eq!(dev_d.len(), 18);
+        assert_eq!(u16::from_le_bytes([dev_d[8], dev_d[9]]), 0x054C);
+        assert_eq!(u16::from_le_bytes([dev_d[10], dev_d[11]]), 0x0CE6);
+
+        let (ret, cfg_d, _) = submit_urb(&mut c, &next_ep0(USBIP_DIR_IN, 227, [0x80, 0x06, 0x00, 0x02, 0, 0, 227, 0]), &[], &[]);
+        assert_eq!(ret.status, 0);
+        assert_eq!(cfg_d.as_slice(), &DUALSENSE_USB_CONFIG_DESCRIPTOR);
+
+        let (ret, str2, _) = submit_urb(&mut c, &next_ep0(USBIP_DIR_IN, 128, [0x80, 0x06, 0x02, 0x03, 0x09, 0x04, 128, 0]), &[], &[]);
+        assert_eq!(ret.status, 0);
+        let prod_u16: Vec<u16> = str2[2..].chunks_exact(2).map(|ch| u16::from_le_bytes([ch[0], ch[1]])).collect();
+        assert_eq!(String::from_utf16_lossy(&prod_u16), "DualSense Wireless Controller");
+
+        let (ret, hid_rd, _) = submit_urb(&mut c, &next_ep0(USBIP_DIR_IN, 273, [0x81, 0x06, 0x00, 0x22, 0x03, 0x00, 0x11, 0x01]), &[], &[]);
+        assert_eq!(ret.status, 0);
+        assert_eq!(hid_rd.as_slice(), &DUALSENSE_USB_HID_REPORT_DESCRIPTOR);
+
+        // 3b. SET_CONFIGURATION(1), SET_INTERFACE(MI_01=1, MI_02=1)
+        let (ret, _, _) = submit_urb(&mut c, &next_ep0(USBIP_DIR_OUT, 0, [0x00, 0x09, 0x01, 0x00, 0, 0, 0, 0]), &[], &[]);
+        assert_eq!(ret.status, 0);
+        let (ret, _, _) = submit_urb(&mut c, &next_ep0(USBIP_DIR_OUT, 0, [0x01, 0x0B, 0x01, 0x00, 0x01, 0x00, 0, 0]), &[], &[]);
+        assert_eq!(ret.status, 0);
+        let (ret, _, _) = submit_urb(&mut c, &next_ep0(USBIP_DIR_OUT, 0, [0x01, 0x0B, 0x01, 0x00, 0x02, 0x00, 0, 0]), &[], &[]);
+        assert_eq!(ret.status, 0);
+        assert!(pacer.snapshot().audio_streaming);
+        assert!(pacer.snapshot().mic_duplex_active);
+
+        // 3c. HID GET_REPORT Feature 0x05 (41B), 0x20 (64B), 0x09 (20B)
+        let (ret, f05, _) = submit_urb(&mut c, &next_ep0(USBIP_DIR_IN, 41, [0xA1, 0x01, 0x05, 0x03, 0x03, 0x00, 41, 0]), &[], &[]);
+        assert_eq!(ret.status, 0);
+        assert_eq!(f05.len(), 41);
+        assert_eq!(f05[0], 0x05);
+        assert_eq!(i16::from_le_bytes([f05[7], f05[8]]), 8192);
+
+        let (ret, f20, _) = submit_urb(&mut c, &next_ep0(USBIP_DIR_IN, 64, [0xA1, 0x01, 0x20, 0x03, 0x03, 0x00, 64, 0]), &[], &[]);
+        assert_eq!(ret.status, 0);
+        assert_eq!(f20.len(), 64);
+        assert_eq!(f20[0], 0x20);
+        assert_eq!(u16::from_le_bytes([f20[44], f20[45]]), 0x0403);
+
+        let (ret, f09, _) = submit_urb(&mut c, &next_ep0(USBIP_DIR_IN, 20, [0xA1, 0x01, 0x09, 0x03, 0x03, 0x00, 20, 0]), &[], &[]);
+        assert_eq!(ret.status, 0);
+        assert_eq!(f09.len(), 20);
+        assert_eq!(f09[0], 0x09);
+
+        // 3d. UAC1 SET_CUR / GET_CUR / GET_MIN / GET_MAX / GET_RES synced live to BluetoothPacer
+        let vol_m12db = (-3072i16).to_le_bytes(); // -12.0 dB => ~50%
+        let (ret, _, _) = submit_urb(&mut c, &next_ep0(USBIP_DIR_OUT, 2, [0x21, 0x01, 0x00, 0x02, 0x00, 0x02, 2, 0]), &vol_m12db, &[]);
+        assert_eq!(ret.status, 0);
+        let (ret, cur_spk, _) = submit_urb(&mut c, &next_ep0(USBIP_DIR_IN, 2, [0xA1, 0x81, 0x00, 0x02, 0x00, 0x02, 2, 0]), &[], &[]);
+        assert_eq!(ret.status, 0);
+        assert_eq!(i16::from_le_bytes([cur_spk[0], cur_spk[1]]), -3072);
+        let (spk_pct, spk_muted) = pacer_handle.host_speaker_control();
+        assert!((45..=55).contains(&spk_pct) && !spk_muted);
+
+        let (ret, min_spk, _) = submit_urb(&mut c, &next_ep0(USBIP_DIR_IN, 2, [0xA1, 0x82, 0x00, 0x02, 0x00, 0x02, 2, 0]), &[], &[]);
+        assert_eq!(ret.status, 0);
+        assert_eq!(i16::from_le_bytes([min_spk[0], min_spk[1]]), -25_600);
+
+        let mic_24db = (6144i16).to_le_bytes(); // +24 dB => 50%
+        let (ret, _, _) = submit_urb(&mut c, &next_ep0(USBIP_DIR_OUT, 2, [0x21, 0x01, 0x00, 0x02, 0x00, 0x05, 2, 0]), &mic_24db, &[]);
+        assert_eq!(ret.status, 0);
+        assert_eq!(pacer_handle.host_mic_control(), (50, false));
+
+        // 3e. HID Interrupt IN (EP 0x84): physical BT 0x31 report -> virtual 64B USB 0x01 report
+        let mut bt31 = [0u8; BT_FULL_REPORT_LEN];
+        bt31[0] = 0x31;
+        bt31[1] = 0x11;
+        bt31[2] = 0x40; // LX
+        bt31[6] = 0xFE; // LT
+        bt31[9] = 0x28; // Cross + neutral hat
+        bt31[54] = 0x17; // Battery 75% charging
+        let crc = crc32_with_prefix(CRC_SEED_BT_INPUT, &bt31[..74]);
+        bt31[74..78].copy_from_slice(&crc.to_le_bytes());
+        assert!(srv.update_physical_input(&bt31));
+
+        let hid_in_cmd = UsbipCmdSubmit {
+            basic: UsbipHeaderBasic {
+                command: USBIP_CMD_SUBMIT,
+                seqnum: { let s = seq; seq += 1; s },
+                devid,
+                direction: USBIP_DIR_IN,
+                ep: EP_HID_INT_IN,
+            },
+            transfer_flags: 0,
+            transfer_buffer_length: 64,
+            start_frame: 0,
+            number_of_packets: -1,
+            interval: 6,
+            setup: [0; 8],
+        };
+        let (ret, usb_in64, _) = submit_urb(&mut c, &hid_in_cmd, &[], &[]);
+        assert_eq!(ret.status, 0);
+        assert_eq!(usb_in64.len(), 64);
+        assert_eq!(usb_in64[0], 0x01);
+        assert_eq!(usb_in64[1], 0x40);
+        assert_eq!(usb_in64[5], 0xFE);
+        assert_eq!(usb_in64[8], 0x28);
+
+        // 3f. HID Interrupt OUT (EP 0x03): game 0x02 adaptive trigger report -> BluetoothPacer
+        let mut game_out48 = [0u8; 48];
+        game_out48[0] = 0x02;
+        game_out48[1] = 0x0C; // R2 + L2 triggers
+        game_out48[11] = 0x26; // R2 pulse
+        game_out48[22] = 0x21; // L2 continuous
+        let hid_out_cmd = UsbipCmdSubmit {
+            basic: UsbipHeaderBasic {
+                command: USBIP_CMD_SUBMIT,
+                seqnum: { let s = seq; seq += 1; s },
+                devid,
+                direction: USBIP_DIR_OUT,
+                ep: EP_HID_INT_OUT,
+            },
+            transfer_flags: 0,
+            transfer_buffer_length: 48,
+            start_frame: 0,
+            number_of_packets: -1,
+            interval: 6,
+            setup: [0; 8],
+        };
+        let (ret, _, _) = submit_urb(&mut c, &hid_out_cmd, &game_out48, &[]);
+        assert_eq!(ret.status, 0);
+
+        // 3g. UAC1 ISO OUT (EP 0x01): 4ch 48kHz PCM (2x 512-frame chunks) -> BluetoothPacer -> BT 0x39 packets!
+        let mut iso_pcm = vec![0u8; TICK_INPUT_FRAMES * 2 * 8];
+        for i in 0..(TICK_INPUT_FRAMES * 2) {
+            let aud = ((2.0 * std::f64::consts::PI * 440.0 * i as f64 / 48_000.0).sin() * 20000.0) as i16;
+            let hap = ((2.0 * std::f64::consts::PI * 160.0 * i as f64 / 48_000.0).sin() * 24000.0) as i16;
+            let off = i * 8;
+            iso_pcm[off..off + 2].copy_from_slice(&aud.to_le_bytes());
+            iso_pcm[off + 2..off + 4].copy_from_slice(&aud.to_le_bytes());
+            iso_pcm[off + 4..off + 6].copy_from_slice(&hap.to_le_bytes());
+            iso_pcm[off + 6..off + 8].copy_from_slice(&hap.to_le_bytes());
+        }
+        let half = iso_pcm.len() / 2;
+        let iso_out_descs = [
+            UsbipIsoPacketDescriptor { offset: 0, length: half as u32, actual_length: 0, status: 0 },
+            UsbipIsoPacketDescriptor { offset: half as u32, length: half as u32, actual_length: 0, status: 0 },
+        ];
+        let iso_out_cmd = UsbipCmdSubmit {
+            basic: UsbipHeaderBasic {
+                command: USBIP_CMD_SUBMIT,
+                seqnum: { let s = seq; seq += 1; s },
+                devid,
+                direction: USBIP_DIR_OUT,
+                ep: EP_AUDIO_ISO_OUT,
+            },
+            transfer_flags: 0,
+            transfer_buffer_length: iso_pcm.len() as i32,
+            start_frame: 0,
+            number_of_packets: 2,
+            interval: 4,
+            setup: [0; 8],
+        };
+        let (ret, _, ret_descs) = submit_urb(&mut c, &iso_out_cmd, &iso_pcm, &iso_out_descs);
+        assert_eq!(ret.status, 0);
+        assert_eq!(ret_descs.len(), 2);
+        assert_eq!(ret_descs[0].actual_length, half as u32);
+        assert_eq!(ret_descs[1].actual_length, half as u32);
+
+        // 3h. UAC1 ISO IN (EP 0x82): 0xD4 mic Opus -> decoded PCM -> virtual USB microphone!
+        pacer.feed_mic_opus_packet(&[MIC_SUBPACKET_TAG, 0xFF, 0xFE, 0x33, 0x44]);
+        let iso_in_descs = [
+            UsbipIsoPacketDescriptor { offset: 0, length: 192, actual_length: 0, status: 0 },
+            UsbipIsoPacketDescriptor { offset: 192, length: 192, actual_length: 0, status: 0 },
+        ];
+        let iso_in_cmd = UsbipCmdSubmit {
+            basic: UsbipHeaderBasic {
+                command: USBIP_CMD_SUBMIT,
+                seqnum: { let s = seq; seq += 1; s },
+                devid,
+                direction: USBIP_DIR_IN,
+                ep: EP_MIC_ISO_IN,
+            },
+            transfer_flags: 0,
+            transfer_buffer_length: 384,
+            start_frame: 0,
+            number_of_packets: 2,
+            interval: 4,
+            setup: [0; 8],
+        };
+        let (ret, mic_pcm, ret_in_descs) = submit_urb(&mut c, &iso_in_cmd, &[], &iso_in_descs);
+        assert_eq!(ret.status, 0);
+        assert_eq!(mic_pcm.len(), 384);
+        assert_eq!(ret_in_descs[0].actual_length, 192);
+        assert!(mic_pcm.iter().any(|&b| b != 0), "decoded 0xD4 mic PCM must stream over UAC1 ISO IN");
+
+        // 3i. USBIP_CMD_UNLINK -> USBIP_RET_UNLINK
+        let mut unlink_hdr = [0u8; USBIP_HEADER_LEN];
+        unlink_hdr[0..20].copy_from_slice(
+            &UsbipHeaderBasic {
+                command: USBIP_CMD_UNLINK,
+                seqnum: seq,
+                devid,
+                direction: 0,
+                ep: 0,
+            }
+            .encode(),
+        );
+        unlink_hdr[20..24].copy_from_slice(&(seq - 1).to_be_bytes());
+        c.write_all(&unlink_hdr).unwrap();
+        let mut ret_unlink = [0u8; USBIP_HEADER_LEN];
+        c.read_exact(&mut ret_unlink).unwrap();
+        let rb = UsbipHeaderBasic::decode(&ret_unlink).unwrap();
+        assert_eq!(rb.command, USBIP_RET_UNLINK);
+        assert_eq!(rb.seqnum, seq);
+
+        // Give pacer a brief window to flush the 0x02 adaptive trigger + 4ch ISO audio into BT reports
+        std::thread::sleep(Duration::from_millis(80));
+        let st = srv.stats();
+        assert!(st.urbs_total >= 14);
+        assert_eq!(st.hid_in_reports, 1);
+        assert_eq!(st.hid_out_reports, 1);
+        assert_eq!(st.iso_out_packets, 2);
+        assert_eq!(st.iso_in_packets, 2);
+        assert_eq!(st.unlinks_handled, 1);
+        let pacer_snap = pacer.snapshot();
+        assert!(
+            pacer_snap.packets_39 > 0 || pacer_snap.packets_31 > 0 || pacer_snap.packets_32 > 0,
+            "USB/IP HID OUT + 4ch ISO OUT must drive real BluetoothPacer output packets"
+        );
+        let captured_pkts = bt_captured.lock().unwrap();
+        assert!(
+            captured_pkts.iter().any(|p| p[0] == 0x39 || p[0] == 0x32 || p[0] == 0x31),
+            "expected captured BT packets driven from USB/IP endpoints"
+        );
+    }
+
+    #[test]
+    fn win32_named_pipe_sddl_commands_snapshot_and_push_end_to_end() {
+        let user_sid = current_user_sid_string().expect("current user SID must resolve");
+        assert!(user_sid.starts_with("S-1-"), "unexpected SID: {user_sid}");
+        let sddl = build_pipe_sddl_for_sid(&user_sid, None);
+        assert!(sddl.contains("(A;;GA;;;SY)") && sddl.contains("(A;;GA;;;BA)"));
+        if !user_sid.eq_ignore_ascii_case("S-1-5-18") {
+            assert!(sddl.contains(&user_sid));
+        }
+
+        // Start ephemeral EngineHost + real Win32 NamedPipeServer on isolated test pipe
+        let pipe_name = format!(r"\\.\pipe\DualFusionNative.UnitTest.{}", std::process::id());
+        let host = Arc::new(EngineHost::start_ephemeral(AppConfig {
+            output_mode: OutputMode::Ds5,
+            bt_full_features: false,
+            hidhide_enabled: false,
+            auto_engage_bt_full: false,
+            rumble_pct: 85,
+            speaker_vol_pct: 80,
+            use_report_39: true,
+            ..AppConfig::default()
+        }));
+        let srv = NamedPipeServer::start(&pipe_name, Arc::clone(&host), None)
+            .expect("Win32 NamedPipeServer must start with current-user SDDL");
+        assert!(!srv.sddl().is_empty());
+
+        // Client 1: PING + initial snapshot
+        let mut cli = PipeEngineClient::connect(&pipe_name, 1000).expect("pipe client must connect");
+        cli.ping().expect("PING -> PONG must succeed");
+        let snap0 = cli.query_snapshot().expect("initial GET_SNAPSHOT must decode");
+        assert_eq!(snap0.engine_mode, EngineRunMode::DaemonPipe);
+        assert!(snap0.pipe_connected);
+        assert_eq!(snap0.config.output_mode, OutputMode::Ds5);
+        assert_eq!(snap0.config.rumble_pct, 85);
+
+        // Client 2: concurrent real-time SUBSCRIBE push stream
+        let mut sub = PipeEngineClient::connect(&pipe_name, 1000)
+            .expect("second pipe client must connect")
+            .into_subscription()
+            .expect("SUBSCRIBE must succeed");
+        let pushed0 = sub.next_snapshot().expect("initial pushed snapshot");
+        assert_eq!(pushed0.config.output_mode, OutputMode::Ds5);
+
+        // Client 1 sends bidirectional commands -> EngineHost applies & pushes to subscriber!
+        cli.send_command(&ServiceCommand::SetOutputMode(OutputMode::Dse)).unwrap();
+        cli.send_command(&ServiceCommand::SetRumblePct(63)).unwrap();
+        cli.send_command(&ServiceCommand::SetSpeakerVolPct(44)).unwrap();
+        cli.send_command(&ServiceCommand::SetAudioRoute(BtAudioRoute::Headphone)).unwrap();
+        cli.send_command(&ServiceCommand::SetUseReport39(false)).unwrap();
+        cli.send_command(&ServiceCommand::SetMicMuted(true)).unwrap();
+
+        // Wait briefly for instant Condvar engine wake & verify via GET_SNAPSHOT
+        let mut snap1 = cli.query_snapshot().unwrap();
+        for _ in 0..20 {
+            if snap1.config.output_mode == OutputMode::Dse
+                && snap1.config.rumble_pct == 63
+                && snap1.config.speaker_vol_pct == 44
+                && snap1.config.bt_audio_route == BtAudioRoute::Headphone
+                && !snap1.config.use_report_39
+                && snap1.config.mic_muted
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+            snap1 = cli.query_snapshot().unwrap();
+        }
+        assert_eq!(snap1.config.output_mode, OutputMode::Dse);
+        assert_eq!(snap1.config.rumble_pct, 63);
+        assert_eq!(snap1.config.speaker_vol_pct, 44);
+        assert_eq!(snap1.config.bt_audio_route, BtAudioRoute::Headphone);
+        assert!(!snap1.config.use_report_39);
+        assert!(snap1.config.mic_muted);
+
+        // Verify pushed snapshot from SUBSCRIBE also reflects the new state
+        let mut got_pushed_update = false;
+        for _ in 0..8 {
+            let p = sub.next_snapshot().expect("pushed snapshot must arrive");
+            if p.config.output_mode == OutputMode::Dse && p.config.rumble_pct == 63 && !p.config.use_report_39 {
+                got_pushed_update = true;
+                break;
+            }
+        }
+        assert!(got_pushed_update, "SUBSCRIBE stream must push updated EngineSnapshot");
+
+        // Snapshot wire codec escaping roundtrip with special characters
+        let mut special = snap1.clone();
+        special.status_banner = "测试;特殊=字符%100\n换行".into();
+        let decoded = decode_snapshot_ipc(&encode_snapshot_ipc(&special)).expect("snapshot codec roundtrip");
+        assert_eq!(decoded.status_banner, special.status_banner);
+
+        drop(sub);
+        drop(cli);
+        drop(srv);
     }
 
     #[test]
@@ -638,6 +1294,7 @@ mod tests {
             speaker_vol_pct: 64,
             allow_bt_mic: true,
             mic_muted: true,
+            use_report_39: false,
             start_minimized: true,
         };
         assert_eq!(AppConfig::deserialize(&cfg.serialize()), cfg);
@@ -651,6 +1308,7 @@ mod tests {
             ServiceCommand::SetSpeakerVolPct(55),
             ServiceCommand::SetAllowBtMic(true),
             ServiceCommand::SetMicMuted(false),
+            ServiceCommand::SetUseReport39(true),
             ServiceCommand::TriggerHapticsTest,
             ServiceCommand::TriggerSpeakerTest,
             ServiceCommand::TriggerAdaptiveTest,

@@ -13,19 +13,25 @@ pub const HAPTIC_OUT_FRAMES: usize = 32;  // 512 / 16 = 32 stereo frames @ 3 kHz
 pub const REPORT32_LOGICAL_LEN: usize = 142;
 pub const REPORT33_LOGICAL_LEN: usize = 206;
 pub const REPORT36_LOGICAL_LEN: usize = 398;
+pub const REPORT39_LOGICAL_LEN: usize = 547;
 pub const WINDOWS_BT_OUTPUT_PAD_LEN: usize = 547;
 
 pub const DEFAULT_HAPTICS_BUFFER_DEPTH: u8 = 0x20; // ~50 ms controller DSP jitter buffer
-pub const MIN_AUDIO_BUFFER_DEPTH: u8 = 0x50;       // 80 frames for smooth Opus playback
+pub const MIN_AUDIO_BUFFER_DEPTH: u8 = 0x50;       // 80 frames for smooth Opus 0x36 playback
+pub const DEFAULT_AUDIO39_BUFFER_DEPTH: u8 = 0x40; // 64 frames for Sony 0x39 2-frame batched audio
 pub const MIC_SUBPACKET_TAG: u8 = 0xD4;
 
-/// 2nd-order Direct Form I biquad state (fc = 1150 Hz @ 48 kHz Butterworth LPF).
+/// 1st-order ~6.1 Hz DC blocker + 2nd-order Butterworth LPF (`fc = 1150 Hz @ 48 kHz`)
+/// + leaky 1st-order error-diffusion quantizer state for Bluetooth voice-coil haptics.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BiquadState {
+    pub hp_x: f64,
+    pub hp_y: f64,
     pub x1: f64,
     pub x2: f64,
     pub y1: f64,
     pub y2: f64,
+    pub err: f64,
 }
 
 impl BiquadState {
@@ -34,8 +40,9 @@ impl BiquadState {
     }
 }
 
-/// 2nd-order Butterworth LPF (`fc = 1150 Hz @ 48 kHz`, `Q = 0.7071`) + 16:1 decimation.
-/// Maps 512 stereo i16 frames (`1024` samples) to 32 stereo signed 8-bit frames (`64` bytes @ 3 kHz).
+/// 1st-order ~6.1 Hz DC blocker + 2nd-order Butterworth LPF (`fc = 1150 Hz @ 48 kHz`, `Q = 0.7071`)
+/// + 16:1 decimation with leaky 1st-order error diffusion -> 32 stereo signed 8-bit frames (`64` bytes @ 3 kHz).
+/// Preserves subtle micro-haptics without 8-bit dead-zone clipping while DC bias and silence settle to bit-exact zero.
 /// Returns `true` if any output sample is non-zero.
 pub fn downsample_haptics_512_to_32(
     pcm512_stereo: &[i16],
@@ -45,23 +52,31 @@ pub fn downsample_haptics_512_to_32(
     st_r: &mut BiquadState,
 ) -> bool {
     debug_assert!(pcm512_stereo.len() >= TICK_INPUT_FRAMES * 2);
+    const HP_R: f64 = 0.9992; // fc ~= 6.1 Hz @ 48 kHz (>60 dB DC rejection, >99.9% passband >=30 Hz)
     const B0: f64 = 0.00512927;
     const B1: f64 = 0.01025853;
     const B2: f64 = 0.00512927;
     const A1: f64 = -1.78731102;
     const A2: f64 = 0.80782809;
+    const SUBTLE_FLOOR: f64 = 1e-4;
 
     let mut active = false;
     let mut out_idx = 0usize;
     for i in 0..TICK_INPUT_FRAMES {
-        let in_l = (pcm512_stereo[i * 2] as f64) / 32768.0;
+        let raw_l = (pcm512_stereo[i * 2] as f64) / 32768.0;
+        let in_l = raw_l - st_l.hp_x + HP_R * st_l.hp_y;
+        st_l.hp_x = raw_l;
+        st_l.hp_y = in_l;
         let y_l = B0 * in_l + B1 * st_l.x1 + B2 * st_l.x2 - A1 * st_l.y1 - A2 * st_l.y2;
         st_l.x2 = st_l.x1;
         st_l.x1 = in_l;
         st_l.y2 = st_l.y1;
         st_l.y1 = y_l;
 
-        let in_r = (pcm512_stereo[i * 2 + 1] as f64) / 32768.0;
+        let raw_r = (pcm512_stereo[i * 2 + 1] as f64) / 32768.0;
+        let in_r = raw_r - st_r.hp_x + HP_R * st_r.hp_y;
+        st_r.hp_x = raw_r;
+        st_r.hp_y = in_r;
         let y_r = B0 * in_r + B1 * st_r.x1 + B2 * st_r.x2 - A1 * st_r.y1 - A2 * st_r.y2;
         st_r.x2 = st_r.x1;
         st_r.x1 = in_r;
@@ -69,8 +84,34 @@ pub fn downsample_haptics_512_to_32(
         st_r.y1 = y_r;
 
         if (i & 15) == 15 {
-            let q_l = ((y_l * gain).clamp(-1.0, 1.0) * 127.0).round() as i8;
-            let q_r = ((y_r * gain).clamp(-1.0, 1.0) * 127.0).round() as i8;
+            let s_l = (y_l * gain).clamp(-1.0, 1.0);
+            let q_l: i8 = if s_l.abs() < SUBTLE_FLOOR {
+                st_l.err *= 0.5;
+                if st_l.err.abs() < 0.05 {
+                    st_l.err = 0.0;
+                }
+                0
+            } else {
+                let target_l = s_l * 127.0 + st_l.err;
+                let q = (target_l.round() as i32).clamp(-127, 127);
+                st_l.err = ((target_l - q as f64) * 0.85).clamp(-1.0, 1.0);
+                q as i8
+            };
+
+            let s_r = (y_r * gain).clamp(-1.0, 1.0);
+            let q_r: i8 = if s_r.abs() < SUBTLE_FLOOR {
+                st_r.err *= 0.5;
+                if st_r.err.abs() < 0.05 {
+                    st_r.err = 0.0;
+                }
+                0
+            } else {
+                let target_r = s_r * 127.0 + st_r.err;
+                let q = (target_r.round() as i32).clamp(-127, 127);
+                st_r.err = ((target_r - q as f64) * 0.85).clamp(-1.0, 1.0);
+                q as i8
+            };
+
             if q_l != 0 || q_r != 0 {
                 active = true;
             }
@@ -82,7 +123,25 @@ pub fn downsample_haptics_512_to_32(
     active
 }
 
-/// Clock-ratio linear resampler mapping 512 stereo frames (10.667 ms) -> 480 stereo frames (10.0 ms Opus frame).
+/// Smooth `-3 dBFS` soft-knee `tanh` limiter preventing DualSense speaker clipping/crackle
+/// on loud bursts while staying bit-exact transparent for normal audio `<= 23170` (`-3 dBFS`).
+#[inline]
+pub fn soft_limit_sample(sample: f64) -> i16 {
+    const KNEE: f64 = 23_170.0;
+    const CEIL: f64 = 32_767.0;
+    const HEADROOM: f64 = CEIL - KNEE;
+    let abs = sample.abs();
+    if abs <= KNEE {
+        return sample.round() as i16;
+    }
+    let excess = (abs - KNEE) / HEADROOM;
+    let limited = KNEE + HEADROOM * excess.tanh();
+    let signed = if sample >= 0.0 { limited } else { -limited };
+    (signed.round() as i32).clamp(-32768, 32767) as i16
+}
+
+/// Clock-ratio linear resampler mapping 512 stereo frames (10.667 ms) -> 480 stereo frames (10.0 ms Opus frame)
+/// with integrated `-3 dBFS` soft-knee limiting.
 /// Returns `true` if audio exceeds silence threshold (`> 16`).
 pub fn resample_512_to_480(
     in512_stereo: &[i16],
@@ -107,8 +166,8 @@ pub fn resample_512_to_480(
             + in512_stereo[idx1 * 2 + 1] as f64 * frac)
             * gain;
 
-        let s_l = (l.round() as i32).clamp(-32768, 32767) as i16;
-        let s_r = (r.round() as i32).clamp(-32768, 32767) as i16;
+        let s_l = soft_limit_sample(l);
+        let s_r = soft_limit_sample(r);
         if s_l.unsigned_abs() > 16 || s_r.unsigned_abs() > 16 {
             active = true;
         }
@@ -359,22 +418,71 @@ pub fn build_report_36(
     buf[REPORT36_LOGICAL_LEN - 4..REPORT36_LOGICAL_LEN].copy_from_slice(&crc.to_le_bytes());
 }
 
+/// Builds official Sony PS5 batched 2-frame Bluetooth audio+haptics Report `0x39` (547B native payload —
+/// 0 wasted pad bytes on Windows `hidbth`, 21.333 ms / 46.875 pkt/s, halving BT radio packet rate vs `0x36`).
+/// Wire layout:
+/// `[0]=0x39`, `[1]=(seq<<4)`, `[2..10]=0x91 0x06 (0x7E/0x7F) <depth>x4 <audio_counter+=2>`,
+/// `[10..12]=0xD2 0x40`, `[12..140]=2x64B haptics`, `[140..142]=(0xD3/0xD6) 0xC8`,
+/// `[142..542]=2x200B Opus`, `[542]=0x00`, `[543..547]=CRC32(0xA2, buf[..543])`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_report_39(
+    buf: &mut [u8],
+    seq: &mut u8,
+    audio_counter: &mut u8,
+    haptics0: &[u8; 64],
+    haptics1: &[u8; 64],
+    opus0: &[u8; 200],
+    opus1: &[u8; 200],
+    headset: bool,
+    duplex_mic: bool,
+    buffer_depth: u8,
+) {
+    assert!(buf.len() >= REPORT39_LOGICAL_LEN);
+    buf.fill(0);
+    let s = *seq;
+    *seq = seq.wrapping_add(1);
+    *audio_counter = audio_counter.wrapping_add(2);
+    buf[0] = 0x39;
+    buf[1] = (s & 0x0F) << 4;
+    buf[2] = 0x91;
+    buf[3] = 0x06;
+    // Bit 7 MUST remain clear (7 audio sections = 0x7F); bit 0 enables mic duplex transport.
+    buf[4] = if duplex_mic { 0x7F } else { 0x7E };
+    let depth = buffer_depth.clamp(0x20, 0x80);
+    buf[5..9].fill(depth);
+    buf[9] = *audio_counter;
+    buf[10] = 0xD2; // 0x12 | 0x40 (batch 2) | 0x80 (sized)
+    buf[11] = 0x40; // 64 bytes per haptics frame -> 128 bytes total
+    buf[12..76].copy_from_slice(haptics0);
+    buf[76..140].copy_from_slice(haptics1);
+    buf[140] = 0xC0 | if headset { 0x16 } else { 0x13 }; // 0xD6 headset / 0xD3 speaker
+    buf[141] = 0xC8; // 200 bytes per Opus frame -> 400 bytes total
+    buf[142..342].copy_from_slice(opus0);
+    buf[342..542].copy_from_slice(opus1);
+    let crc = crc32_with_prefix(CRC_SEED_BT_OUTPUT, &buf[..REPORT39_LOGICAL_LEN - 4]);
+    buf[REPORT39_LOGICAL_LEN - 4..REPORT39_LOGICAL_LEN].copy_from_slice(&crc.to_le_bytes());
+}
+
 /// Pre-`InputFrame::parse` filter extracting `0xD4` wireless microphone Opus uplink packets from BT `0x31`.
-/// Safely ignores normal gamepad `0x31` frames even when `LY == 0xD4`.
+/// Verifies 78-byte report size, non-gamepad low nibble, and IEEE CRC32(`0xA1`) so normal gamepad frames
+/// (even when `LY == 0xD4`) and RF-corrupted frames never reach Opus decoding.
 pub fn try_extract_bt_mic_packet(raw_bt_input: &[u8]) -> Option<&[u8]> {
-    if raw_bt_input.len() < 16 || raw_bt_input[0] != 0x31 {
+    if raw_bt_input.len() != 78 || raw_bt_input[0] != 0x31 {
         return None;
     }
-    if raw_bt_input[3] == MIC_SUBPACKET_TAG
-        && ((raw_bt_input[1] & 0x0F) != 0x01
-            || (raw_bt_input[4] == 0xFF && raw_bt_input[5] == 0xFE))
-    {
-        let end = raw_bt_input.len().checked_sub(4)?;
-        if end > 3 {
-            return Some(&raw_bt_input[3..end]);
-        }
+    if (raw_bt_input[1] & 0x0F) == 0x01 || raw_bt_input[3] != MIC_SUBPACKET_TAG {
+        return None;
     }
-    None
+    let expected = u32::from_le_bytes([
+        raw_bt_input[74],
+        raw_bt_input[75],
+        raw_bt_input[76],
+        raw_bt_input[77],
+    ]);
+    if expected != crc32_with_prefix(crate::protocol::CRC_SEED_BT_INPUT, &raw_bt_input[..74]) {
+        return None;
+    }
+    Some(&raw_bt_input[3..74])
 }
 
 /// Perceptual mapping for Sony UAC speaker gain (`-100..0 dB`) -> `0..100%`.

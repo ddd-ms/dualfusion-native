@@ -17,6 +17,7 @@ pub struct AppConfig {
     pub speaker_vol_pct: u8,
     pub allow_bt_mic: bool,
     pub mic_muted: bool,
+    pub use_report_39: bool,
     pub start_minimized: bool,
 }
 
@@ -32,6 +33,7 @@ impl Default for AppConfig {
             speaker_vol_pct: 80,
             allow_bt_mic: false,
             mic_muted: false,
+            use_report_39: true,
             start_minimized: false,
         }
     }
@@ -40,7 +42,7 @@ impl Default for AppConfig {
 impl AppConfig {
     pub fn serialize(&self) -> String {
         format!(
-            "output_mode={}\nbt_full_features={}\nhidhide_enabled={}\nauto_engage_bt_full={}\nbt_audio_route={}\nrumble_pct={}\nspeaker_vol_pct={}\nallow_bt_mic={}\nmic_muted={}\nstart_minimized={}\n",
+            "output_mode={}\nbt_full_features={}\nhidhide_enabled={}\nauto_engage_bt_full={}\nbt_audio_route={}\nrumble_pct={}\nspeaker_vol_pct={}\nallow_bt_mic={}\nmic_muted={}\nuse_report_39={}\nstart_minimized={}\n",
             self.output_mode as u8,
             self.bt_full_features as u8,
             self.hidhide_enabled as u8,
@@ -50,6 +52,7 @@ impl AppConfig {
             self.speaker_vol_pct.min(100),
             self.allow_bt_mic as u8,
             self.mic_muted as u8,
+            self.use_report_39 as u8,
             self.start_minimized as u8,
         )
     }
@@ -89,6 +92,7 @@ impl AppConfig {
                 }
                 "allow_bt_mic" => cfg.allow_bt_mic = parse_bool(v),
                 "mic_muted" => cfg.mic_muted = parse_bool(v),
+                "use_report_39" => cfg.use_report_39 = parse_bool(v),
                 "start_minimized" => cfg.start_minimized = parse_bool(v),
                 _ => {}
             }

@@ -4,6 +4,8 @@ mod tray;
 mod ui;
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use windows::core::PCWSTR;
@@ -37,8 +39,13 @@ use dualfusion_core::bluetooth::open_windows_bluetooth_settings;
 use dualfusion_core::config::AppConfig;
 use dualfusion_core::hidhide::run_filter_guard_process;
 use dualfusion_core::pacer::HighResTimer;
-use dualfusion_core::protocol::OutputMode;
-use dualfusion_core::service::{EngineHost, ServiceCommand};
+use dualfusion_core::protocol::{ControllerModel, OutputMode};
+use dualfusion_core::service::{
+    current_user_sid_string, is_pipe_engine_online, run_as_windows_service,
+    run_headless_engine_daemon, EngineController, EngineHost, NamedPipeServer, PipeEngineClient,
+    ServiceCommand, SERVICE_PIPE_NAME,
+};
+use dualfusion_core::usbip::{enumerate_vhci_device_paths, UsbipCompositeServer};
 
 use crate::tray::{
     TrayController, IDM_EXIT, IDM_MODE_BASE, IDM_OPEN_BT_SETTINGS, IDM_SHOW_WINDOW,
@@ -52,7 +59,7 @@ const WINDOW_LOGICAL_W: i32 = 760;
 const WINDOW_LOGICAL_H: i32 = 596;
 
 struct AppState {
-    host: EngineHost,
+    host: EngineController,
     ui: Direct2dUi,
     tray: TrayController,
     wake_msg: u32,
@@ -75,7 +82,34 @@ fn main() {
         return;
     }
 
-    // 2. CLI version & headless verification (`--version`, `--self-check`)
+    // 2. Native Windows Service SCM mode (`--service`)
+    if args.iter().any(|a| a == "--service") {
+        if let Err(e) = run_as_windows_service() {
+            attach_parent_console();
+            eprintln!("DualFusion Native Windows Service error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    // 3. Headless background engine daemon (`--engine-daemon`, zero GUI / zero GPU RAM)
+    if args.iter().any(|a| a == "--engine-daemon") {
+        attach_parent_console();
+        let extra_sid = args
+            .iter()
+            .position(|a| a == "--pipe-user-sid")
+            .and_then(|i| args.get(i + 1))
+            .map(|s| s.as_str());
+        let smoke_ms = args
+            .iter()
+            .position(|a| a == "--daemon-smoke-ms")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|s| s.parse::<u64>().ok());
+        run_engine_daemon_cli(extra_sid, smoke_ms);
+        return;
+    }
+
+    // 4. CLI version & headless verification (`--version`, `--self-check`)
     if args.iter().any(|a| a == "--version") {
         attach_parent_console();
         println!("DualFusion Native v{} (Rust + Direct2D/Win32, x86_64)", dualfusion_core::version());
@@ -97,6 +131,7 @@ fn main() {
     }
 
     let start_minimized = args.iter().any(|a| a == "--minimized");
+    let ui_only = args.iter().any(|a| a == "--ui-only");
 
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -123,7 +158,7 @@ fn main() {
         None
     };
 
-    let exit_code = run_gui(start_minimized, wake_msg, smoke_gui_ms);
+    let exit_code = run_gui(start_minimized, ui_only, wake_msg, smoke_gui_ms);
 
     if let Some(m) = single_mutex {
         unsafe {
@@ -136,7 +171,61 @@ fn main() {
     }
 }
 
-fn run_gui(start_minimized: bool, wake_msg: u32, smoke_gui_ms: Option<u32>) -> i32 {
+fn run_engine_daemon_cli(extra_sid: Option<&str>, smoke_ms: Option<u64>) {
+    let mutex_name = to_wide("Local\\DualFusionNative.EngineDaemon");
+    let daemon_mutex = unsafe { CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr())) }.ok();
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        println!("DualFusion Native Engine Daemon is already running on {SERVICE_PIPE_NAME}");
+        if let Some(h) = daemon_mutex {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
+        return;
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    if let Some(ms) = smoke_ms {
+        let t_stop = Arc::clone(&stop);
+        let _ = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(ms.max(80)));
+            t_stop.store(true, Ordering::Release);
+        });
+    }
+
+    let cfg = if smoke_ms.is_some() {
+        AppConfig {
+            bt_full_features: false,
+            hidhide_enabled: false,
+            auto_engage_bt_full: false,
+            ..AppConfig::default()
+        }
+    } else {
+        AppConfig::load_default()
+    };
+
+    println!(
+        "DualFusion Native v{} headless engine daemon listening on {}",
+        dualfusion_core::version(),
+        SERVICE_PIPE_NAME
+    );
+    if let Err(e) = run_headless_engine_daemon(cfg, SERVICE_PIPE_NAME, extra_sid, stop) {
+        eprintln!("Engine daemon failed: {e}");
+        if let Some(h) = daemon_mutex {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
+        std::process::exit(1);
+    }
+    if let Some(h) = daemon_mutex {
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
+fn run_gui(start_minimized: bool, ui_only: bool, wake_msg: u32, smoke_gui_ms: Option<u32>) -> i32 {
     let t_gui_start = Instant::now();
     let hinstance = unsafe { GetModuleHandleW(PCWSTR::null()) }.unwrap_or_default();
     let class_name = to_wide("DualFusionNativeMainWnd");
@@ -235,7 +324,11 @@ fn run_gui(start_minimized: bool, wake_msg: u32, smoke_gui_ms: Option<u32>) -> i
         AppConfig::load_default()
     };
     let minimize = start_minimized || cfg.start_minimized;
-    let host = EngineHost::start(cfg);
+    let host = if smoke_gui_ms.is_some() {
+        EngineController::InProcess(Arc::new(EngineHost::start_ephemeral(cfg)))
+    } else {
+        EngineController::auto_connect_or_start(cfg, ui_only)
+    };
     let Ok(ui) = Direct2dUi::new(dpi_scale) else {
         let _ = unsafe { DestroyWindow(hwnd) };
         return 2;
@@ -556,21 +649,42 @@ fn run_self_check() {
         }
     }
 
-    let host = EngineHost::start(AppConfig {
+    let host = Arc::new(EngineHost::start_ephemeral(AppConfig {
         bt_full_features: false,
         hidhide_enabled: false,
         auto_engage_bt_full: false,
         ..AppConfig::default()
-    });
+    }));
     let cold_init_ms = t0.elapsed().as_secs_f64() * 1000.0;
     std::thread::sleep(std::time::Duration::from_millis(120));
     let snap = host.snapshot();
+
+    // Live self-check of local loopback USB/IP v1.1.1 server & SDDL-protected Win32 Named Pipe IPC
+    let usbip_probe = UsbipCompositeServer::start(ControllerModel::DualSense, 0, None);
+    let usbip_ok = usbip_probe.as_ref().map(|s| s.port()).ok();
+    drop(usbip_probe);
+
+    let test_pipe = format!(r"\\.\pipe\DualFusionNative.SelfCheck.{}", std::process::id());
+    let pipe_ok = NamedPipeServer::start(&test_pipe, Arc::clone(&host), None)
+        .and_then(|_srv| {
+            let mut cli = PipeEngineClient::connect(&test_pipe, 500)?;
+            cli.ping()?;
+            let _ = cli.query_snapshot()?;
+            Ok(())
+        })
+        .is_ok();
+    let sid_ok = current_user_sid_string().is_ok();
+    let daemon_online = is_pipe_engine_online(SERVICE_PIPE_NAME, 50);
+    let vhci_count = enumerate_vhci_device_paths().len();
 
     println!("=== DualFusion Native Self-Check ===");
     println!("version            : {}", dualfusion_core::version());
     println!("direct2d_dwrite    : {}", if d2d_ok.is_ok() { "OK" } else { "FAIL" });
     println!("tray_vector_hicon  : {}", if icon_ok { "OK" } else { "FAIL" });
     println!("high_res_timer     : {}", if timer_ok { "HIGH_RES (~0.3ms)" } else { "STANDARD" });
+    println!("usbip_loopback_srv : {}", match usbip_ok { Some(p) => format!("OK (127.0.0.1:{p})"), None => "FAIL".into() });
+    println!("usbip_win2_vhci    : {} interface(s)", vhci_count);
+    println!("named_pipe_sddl    : {} (sid_ok={}, daemon_online={})", if pipe_ok { "OK" } else { "FAIL" }, sid_ok, daemon_online);
     println!("bt_adapter         : {} (radio_on={}, paired_ds={})", snap.bt_env.has_adapter, snap.bt_env.radio_enabled, snap.bt_env.paired_controllers.len());
     println!("onboarding_step    : {:?}", snap.onboarding_step);
     println!("drivers            : usbip={:?}, hidhide={:?}, vigem={:?}, opus={}", snap.drivers.usbip_win2, snap.drivers.hidhide, snap.drivers.vigembus, snap.drivers.opus_available);
@@ -582,7 +696,7 @@ fn run_self_check() {
 
     drop(host);
     unsafe { CoUninitialize() };
-    if d2d_ok.is_err() || !icon_ok {
+    if d2d_ok.is_err() || !icon_ok || usbip_ok.is_none() || !pipe_ok {
         std::process::exit(1);
     }
 }

@@ -26,7 +26,9 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 use dualfusion_core::bluetooth::{open_windows_bluetooth_settings, OnboardingStep};
 use dualfusion_core::protocol::{BtAudioRoute, OutputMode, Transport};
-use dualfusion_core::service::{EngineHost, EngineSnapshot, ServiceCommand, SERVICE_PIPE_NAME};
+use dualfusion_core::service::{
+    EngineController, EngineRunMode, EngineSnapshot, ServiceCommand, SERVICE_PIPE_NAME,
+};
 use dualfusion_core::usbip::{
     open_hidhide_install_guide, open_usbip_install_guide, open_vigem_install_guide, DriverState,
 };
@@ -195,7 +197,7 @@ impl Direct2dUi {
         None
     }
 
-    pub fn on_click_px(&mut self, x_px: i32, y_px: i32, host: &EngineHost, snap: &EngineSnapshot) -> bool {
+    pub fn on_click_px(&mut self, x_px: i32, y_px: i32, host: &EngineController, snap: &EngineSnapshot) -> bool {
         let x = (x_px as f32) / self.dpi_scale;
         let y = (y_px as f32) / self.dpi_scale;
         let Some(action) = self.hit_at(x, y) else {
@@ -416,7 +418,7 @@ impl Direct2dUi {
         );
 
         let sub_text = format!(
-            "当前模式：{}  |  {}  |  起搏器：{}（0x31:{} · 0x32:{} · 0x36:{} · 麦:{}）",
+            "当前模式：{}  |  {}  |  起搏器：{}（31:{} · 32:{} · 36:{} · 39:{} · 麦:{}）",
             snap.config.output_mode.label_zh(),
             if snap.hidhide_active {
                 "HidHide 隐藏中"
@@ -435,6 +437,7 @@ impl Direct2dUi {
             snap.pacer.packets_31,
             snap.pacer.packets_32,
             snap.pacer.packets_36,
+            snap.pacer.packets_39,
             snap.pacer.mic_packets,
         );
         draw_text(
@@ -1077,11 +1080,17 @@ impl Direct2dUi {
             brush,
             &self.fmt_small,
             &format!(
-                "IPC 管道端点：{SERVICE_PIPE_NAME}  |  当前服务状态：{}  |  刷新探测驱动与蓝牙状态 →",
-                if snap.drivers.windows_service_installed {
-                    "系统服务已注册"
+                "IPC：{SERVICE_PIPE_NAME}  |  运行模式：{}{}  |  USB/IP：{}",
+                snap.engine_mode.label_zh(),
+                if snap.engine_mode == EngineRunMode::DaemonPipe {
+                    if snap.pipe_connected { " (已在线)" } else { " (等待重连)" }
                 } else {
-                    "进程内独立引擎线程"
+                    ""
+                },
+                if snap.usbip.running {
+                    format!("127.0.0.1:{} (URB {})", snap.usbip.port, snap.usbip.urbs_total)
+                } else {
+                    "待机".to_string()
                 }
             ),
             rect(pad + 18.0, svc_card.top + 36.0, pad + content_w - 130.0, svc_card.bottom - 8.0),
