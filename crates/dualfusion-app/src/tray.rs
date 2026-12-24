@@ -91,12 +91,18 @@ impl TrayController {
                 Some(Transport::Usb) => "USB",
                 None => "",
             };
-            let batt = snap
-                .battery_pct
-                .map(|b| format!(" {b}%"))
-                .unwrap_or_default();
+            let hz = if snap.polling_hz > 0 {
+                format!(" · {} Hz", snap.polling_hz)
+            } else {
+                String::new()
+            };
+            let batt = match snap.battery_pct {
+                Some(b) if snap.charging => format!(" {b}%⚡"),
+                Some(b) => format!(" {b}%"),
+                None => String::new(),
+            };
             format!(
-                "DualFusion Native · {model} {bus}{batt} · {}",
+                "DualFusion Native · {model} {bus}{hz}{batt} · {}",
                 snap.config.output_mode.label_zh()
             )
         } else {

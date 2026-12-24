@@ -3,6 +3,9 @@
 
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
+use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 
 use windows::core::{GUID, PCWSTR};
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
@@ -26,10 +29,16 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentThread, ResetEvent, SetThreadPriority, WaitForSingleObject,
+    THREAD_PRIORITY_ABOVE_NORMAL,
+};
 
-use crate::pacer::BtOutputSink;
-use crate::protocol::{ControllerModel, Transport, SONY_VID, USB_INPUT_REPORT_LEN};
+use crate::dsp::try_extract_bt_mic_packet;
+use crate::pacer::{BtOutputSink, PacerHandle};
+use crate::protocol::{ControllerModel, InputFrame, Transport, SONY_VID, USB_INPUT_REPORT_LEN};
+use crate::usbip::UsbipInputHandle;
 
 #[derive(Debug, Clone)]
 pub struct ProbedController {
@@ -421,6 +430,8 @@ impl HidControllerStream {
         if unsafe { WaitForSingleObject(self.read_ev, timeout_ms) } != WAIT_OBJECT_0 {
             unsafe {
                 let _ = CancelIoEx(self.handle, Some(&ov));
+                let mut cancelled_bytes = 0u32;
+                let _ = GetOverlappedResult(self.handle, &ov, &mut cancelled_bytes, true);
             }
             return Ok(0);
         }
@@ -480,6 +491,286 @@ impl Drop for HidControllerStream {
             }
             if !self.handle.is_invalid() {
                 let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+// ==================== HIGH-PRIORITY PHYSICAL HID READER & SLIDING-WINDOW HZ METER ====================
+
+/// Abstract bounded-timeout HID input source (`HidControllerStream` or deterministic test source).
+pub trait HidInputSource: Send {
+    fn read_report_timeout(&mut self, buf: &mut [u8], timeout_ms: u32) -> Result<usize, String>;
+}
+
+impl HidInputSource for HidControllerStream {
+    fn read_report_timeout(&mut self, buf: &mut [u8], timeout_ms: u32) -> Result<usize, String> {
+        HidControllerStream::read_report_timeout(self, buf, timeout_ms)
+    }
+}
+
+const RATE_RING_CAP: usize = 1024;
+const DEFAULT_RATE_WINDOW_US: u64 = 500_000; // 500 ms sliding window (handles up to 2000 Hz zero-alloc)
+
+/// Zero-allocation sliding-window polling-rate estimator (`polling_hz`) for 250–1000 Hz HID streams.
+pub struct PollingRateMeter {
+    timestamps_us: Box<[u64; RATE_RING_CAP]>,
+    head: usize,
+    count: usize,
+    window_us: u64,
+}
+
+impl PollingRateMeter {
+    pub fn new(window_us: u64) -> Self {
+        Self {
+            timestamps_us: Box::new([0u64; RATE_RING_CAP]),
+            head: 0,
+            count: 0,
+            window_us: window_us.max(50_000),
+        }
+    }
+
+    pub fn with_default_window() -> Self {
+        Self::new(DEFAULT_RATE_WINDOW_US)
+    }
+
+    fn evict_older_than(&mut self, now_us: u64) {
+        let cutoff = now_us.saturating_sub(self.window_us);
+        while self.count > 0 {
+            let oldest = self.timestamps_us[self.head];
+            if oldest < cutoff {
+                self.head = (self.head + 1) & (RATE_RING_CAP - 1);
+                self.count -= 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Records a newly arrived gamepad report timestamp (`now_us`) and returns smoothed Hz.
+    pub fn record_at(&mut self, now_us: u64) -> u16 {
+        self.evict_older_than(now_us);
+        if self.count == RATE_RING_CAP {
+            self.head = (self.head + 1) & (RATE_RING_CAP - 1);
+            self.count -= 1;
+        }
+        let tail = (self.head + self.count) & (RATE_RING_CAP - 1);
+        self.timestamps_us[tail] = now_us;
+        self.count += 1;
+        self.compute_hz()
+    }
+
+    /// Evaluates current Hz at `now_us`, decaying cleanly to `0` once no frames arrive in the window.
+    pub fn rate_hz_at(&mut self, now_us: u64) -> u16 {
+        self.evict_older_than(now_us);
+        self.compute_hz()
+    }
+
+    fn compute_hz(&self) -> u16 {
+        if self.count < 2 {
+            return 0;
+        }
+        let oldest = self.timestamps_us[self.head];
+        let newest_idx = (self.head + self.count - 1) & (RATE_RING_CAP - 1);
+        let newest = self.timestamps_us[newest_idx];
+        let span_us = newest.saturating_sub(oldest);
+        if span_us < 10_000 {
+            // Need >= 10 ms span to avoid startup division noise
+            return 0;
+        }
+        let intervals = (self.count - 1) as u128;
+        let hz = (intervals * 1_000_000u128 + (span_us as u128) / 2) / (span_us as u128);
+        hz.min(4000) as u16
+    }
+}
+
+/// Lock-free atomic snapshot read by `EngineHost` / Direct2D UI / Named Pipe IPC.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HidReaderTelemetry {
+    pub polling_hz: u16,
+    pub frames_total: u64,
+    pub mic_frames_total: u64,
+    pub battery_pct: Option<u8>,
+    pub charging: bool,
+    pub io_error: bool,
+}
+
+#[derive(Clone, Default)]
+struct ReaderTargets {
+    usbip: Option<UsbipInputHandle>,
+    pacer: Option<PacerHandle>,
+}
+
+struct ReaderShared {
+    stop: AtomicBool,
+    io_error: AtomicBool,
+    polling_hz: AtomicU16,
+    frames_total: AtomicU64,
+    mic_frames_total: AtomicU64,
+    battery_pct: AtomicI16,
+    charging: AtomicBool,
+    last_frame_us: AtomicU64,
+    target_gen: AtomicU64,
+    targets: Mutex<ReaderTargets>,
+}
+
+fn qpc_microseconds() -> u64 {
+    let mut freq = 0i64;
+    let mut now = 0i64;
+    unsafe {
+        let _ = QueryPerformanceFrequency(&mut freq);
+        let _ = QueryPerformanceCounter(&mut now);
+    }
+    if freq <= 0 || now <= 0 {
+        return 0;
+    }
+    ((now as u128 * 1_000_000u128) / (freq as u128)) as u64
+}
+
+/// Dedicated high-priority (`THREAD_PRIORITY_ABOVE_NORMAL`) physical DualSense HID reader thread.
+/// Eliminates the 60 ms worker-loop polling bottleneck:
+/// - Reads USB `0x01` (250–1000 Hz) & BT `0x31` (250–500 Hz) continuously with zero heap allocation.
+/// - Immediately feeds `0xD4` wireless mic Opus frames straight into `BluetoothPacer`.
+/// - Zero-alloc converts gamepad reports into 64B USB `0x01` and pushes atomically into `UsbipCompositeServer`
+///   with instant Condvar wake (`< 1 ms` end-to-end input latency).
+/// - Tracks live sliding-window `polling_hz` & battery/charging state via lock-free atomics.
+pub struct PhysicalHidReader {
+    shared: Arc<ReaderShared>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl PhysicalHidReader {
+    pub fn start(
+        mut source: Box<dyn HidInputSource>,
+        usbip: Option<UsbipInputHandle>,
+        pacer: Option<PacerHandle>,
+    ) -> Result<Self, String> {
+        let shared = Arc::new(ReaderShared {
+            stop: AtomicBool::new(false),
+            io_error: AtomicBool::new(false),
+            polling_hz: AtomicU16::new(0),
+            frames_total: AtomicU64::new(0),
+            mic_frames_total: AtomicU64::new(0),
+            battery_pct: AtomicI16::new(-1),
+            charging: AtomicBool::new(false),
+            last_frame_us: AtomicU64::new(0),
+            target_gen: AtomicU64::new(1),
+            targets: Mutex::new(ReaderTargets { usbip, pacer }),
+        });
+
+        let t_shared = Arc::clone(&shared);
+        let worker = thread::Builder::new()
+            .name("dualfusion-hid-reader".into())
+            .spawn(move || {
+                unsafe {
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                }
+                run_hid_reader_loop(&mut *source, t_shared);
+            })
+            .map_err(|e| format!("Failed to spawn physical HID reader thread: {e}"))?;
+
+        Ok(Self {
+            shared,
+            worker: Some(worker),
+        })
+    }
+
+    /// Hot-swaps the downstream `UsbipInputHandle` and `PacerHandle` without restarting the HID thread.
+    pub fn set_targets(&self, usbip: Option<UsbipInputHandle>, pacer: Option<PacerHandle>) {
+        if let Ok(mut guard) = self.shared.targets.lock() {
+            guard.usbip = usbip;
+            guard.pacer = pacer;
+            self.shared.target_gen.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Lock-free atomic telemetry snapshot (`polling_hz`, battery, frame counters).
+    pub fn telemetry(&self) -> HidReaderTelemetry {
+        let last_us = self.shared.last_frame_us.load(Ordering::Relaxed);
+        let now_us = qpc_microseconds();
+        let hz = if last_us == 0 || now_us.saturating_sub(last_us) > 650_000 {
+            0
+        } else {
+            self.shared.polling_hz.load(Ordering::Relaxed)
+        };
+        let batt_raw = self.shared.battery_pct.load(Ordering::Relaxed);
+        HidReaderTelemetry {
+            polling_hz: hz,
+            frames_total: self.shared.frames_total.load(Ordering::Relaxed),
+            mic_frames_total: self.shared.mic_frames_total.load(Ordering::Relaxed),
+            battery_pct: if batt_raw >= 0 {
+                Some((batt_raw as u8).min(100))
+            } else {
+                None
+            },
+            charging: self.shared.charging.load(Ordering::Relaxed),
+            io_error: self.shared.io_error.load(Ordering::Acquire),
+        }
+    }
+}
+
+impl Drop for PhysicalHidReader {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn run_hid_reader_loop(source: &mut dyn HidInputSource, shared: Arc<ReaderShared>) {
+    let mut buf = [0u8; 128];
+    let mut meter = PollingRateMeter::with_default_window();
+    let mut seen_gen = 0u64;
+    let mut local_usbip: Option<UsbipInputHandle> = None;
+    let mut local_pacer: Option<PacerHandle> = None;
+
+    while !shared.stop.load(Ordering::Acquire) {
+        // Refresh downstream handles only when target_gen changes (zero mutex lock in hot path!)
+        let cur_gen = shared.target_gen.load(Ordering::Acquire);
+        if cur_gen != seen_gen {
+            if let Ok(g) = shared.targets.lock() {
+                local_usbip = g.usbip.clone();
+                local_pacer = g.pacer.clone();
+                seen_gen = cur_gen;
+            }
+        }
+
+        match source.read_report_timeout(&mut buf, 10) {
+            Ok(0) => {
+                let now_us = qpc_microseconds();
+                let hz = meter.rate_hz_at(now_us);
+                shared.polling_hz.store(hz, Ordering::Relaxed);
+            }
+            Ok(n) => {
+                let raw = &buf[..n];
+                if let Some(mic_opus) = try_extract_bt_mic_packet(raw) {
+                    shared.mic_frames_total.fetch_add(1, Ordering::Relaxed);
+                    if let Some(ref pacer) = local_pacer {
+                        pacer.feed_mic_opus_packet(mic_opus);
+                    }
+                } else {
+                    if let Some(ref usbip) = local_usbip {
+                        usbip.push_physical_raw(raw);
+                    }
+                    let now_us = qpc_microseconds();
+                    let hz = meter.record_at(now_us);
+                    shared.polling_hz.store(hz, Ordering::Relaxed);
+                    shared.last_frame_us.store(now_us, Ordering::Relaxed);
+                    shared.frames_total.fetch_add(1, Ordering::Relaxed);
+
+                    if let Some(frame) = InputFrame::parse(raw) {
+                        if let Some(batt) = frame.battery_pct {
+                            shared.battery_pct.store(batt as i16, Ordering::Relaxed);
+                            shared.charging.store(frame.charging, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                shared.io_error.store(true, Ordering::Release);
+                shared.polling_hz.store(0, Ordering::Relaxed);
+                break;
             }
         }
     }

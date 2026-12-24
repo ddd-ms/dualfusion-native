@@ -3,6 +3,7 @@
 //! Zero-GC, zero-.NET native Rust core for DualSense / DualSense Edge USB & Bluetooth
 //! full-featured connectivity on Windows 10/11 x64.
 
+pub mod audio_guard;
 pub mod bluetooth;
 pub mod config;
 pub mod dsp;
@@ -20,9 +21,16 @@ pub fn version() -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
+    use crate::audio_guard::{
+        classify_audio_endpoint, match_dualsense_vid_pid, parse_wave_format,
+        plan_anti_hijack_restores, AudioChannelState, AudioGuard, AudioRole, DefaultAudioSnapshot,
+        WaveFormatExtensible, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, KSDATAFORMAT_SUBTYPE_PCM,
+        SPEAKER_MASK_QUAD, SPEAKER_MASK_STEREO, WAVE_FORMAT_EXTENSIBLE, WAVE_FORMAT_PCM,
+    };
     use crate::bluetooth::{
         is_dualsense_bt_name, BluetoothEnvironment, BtOnboardingFsm, OnboardingStep,
         PairedDualSenseInfo,
@@ -37,9 +45,12 @@ mod tests {
         MIN_AUDIO_BUFFER_DEPTH, OPUS_INPUT_FRAMES, REPORT32_LOGICAL_LEN, REPORT33_LOGICAL_LEN,
         REPORT36_LOGICAL_LEN, REPORT39_LOGICAL_LEN, TICK_INPUT_FRAMES, WINDOWS_BT_OUTPUT_PAD_LEN,
     };
-    use crate::hid::{instance_id_from_hid_path, is_virtual_bus_id, normalize_device_path};
+    use crate::hid::{
+        instance_id_from_hid_path, is_virtual_bus_id, normalize_device_path, HidInputSource,
+        PhysicalHidReader, PollingRateMeter,
+    };
     use crate::hidhide::{decode_multi_sz, encode_multi_sz, HideChange};
-    use crate::opus::{MockOpusCodec, OpusFrameEncoder};
+    use crate::opus::{build_candidate_opus_paths, MockOpusCodec, OpusFrameEncoder};
     use crate::pacer::{BluetoothPacer, BtOutputSink, HighResTimer, MicUplinkSink, PacerConfig};
     use crate::protocol::{
         btn, crc32_with_prefix, fill_bt_voice_coil_init_body, make_bt_passthrough_31,
@@ -50,8 +61,10 @@ mod tests {
         CRC_SEED_BT_OUTPUT, USB_INPUT_REPORT_LEN, USB_OUTPUT_REPORT_LEN,
     };
     use crate::service::{
-        build_pipe_sddl_for_sid, current_user_sid_string, decode_snapshot_ipc, encode_snapshot_ipc,
-        EngineHost, EngineRunMode, NamedPipeServer, PipeEngineClient, ServiceCommand,
+        build_pipe_sddl_for_sid, build_service_binary_path, current_user_sid_string,
+        decode_snapshot_ipc, encode_snapshot_ipc, is_valid_windows_sid,
+        query_windows_service_state, EngineHost, EngineRunMode, EngineSnapshot, NamedPipeServer,
+        PipeEngineClient, ServiceCommand,
     };
     use crate::usbip::{
         CompositeDeviceIdentity, PluginHardwareIoctl, PlugoutHardwareIoctl, UsbipCmdSubmit,
@@ -1312,10 +1325,407 @@ mod tests {
             ServiceCommand::TriggerHapticsTest,
             ServiceCommand::TriggerSpeakerTest,
             ServiceCommand::TriggerAdaptiveTest,
+            ServiceCommand::AudioGuardPromoteQuad,
+            ServiceCommand::AudioGuardRestoreDefaults,
             ServiceCommand::RefreshEnvironment,
         ];
         for c in cmds {
             assert_eq!(ServiceCommand::decode_ipc_line(&c.encode_ipc_line()), Some(c));
         }
+
+        // Verify v0.3.0 snapshot IPC roundtrip (polling_hz, hid_frames, opus_path, AudioGuard, service state)
+        let mut snap = EngineSnapshot::default();
+        snap.polling_hz = 1000;
+        snap.hid_frames_total = 42_000;
+        snap.drivers.opus_available = true;
+        snap.drivers.opus_version = "libopus 1.5.2".into();
+        snap.drivers.opus_path = r"C:\Users\Test\AppData\Local\Programs\DualFusion\opus.dll".into();
+        snap.drivers.windows_service_installed = true;
+        snap.drivers.windows_service_running = true;
+        snap.audio_guard.channel_state = AudioChannelState::Quad4ChReady;
+        snap.audio_guard.endpoint_name = "Speakers (Wireless Controller)".into();
+        snap.audio_guard.channels = 4;
+        snap.audio_guard.sample_rate = 48_000;
+        snap.audio_guard.channel_mask = SPEAKER_MASK_QUAD;
+        snap.audio_guard.volume_pct = 100;
+        snap.audio_guard.is_virtual_bus = true;
+        snap.audio_guard.default_render_name = "Realtek Speakers".into();
+        snap.audio_guard.default_capture_name = "USB Microphone".into();
+        snap.audio_guard.anti_hijack_armed = true;
+        snap.audio_guard.restore_count = 3;
+        snap.audio_guard.quad_promotions = 2;
+        snap.audio_guard.policy_config_available = true;
+        snap.audio_guard.last_action = "已升格 4ch Quad;无劫持=OK".into();
+
+        let dec = decode_snapshot_ipc(&encode_snapshot_ipc(&snap)).expect("v0.3.0 snapshot IPC roundtrip");
+        assert_eq!(dec.polling_hz, 1000);
+        assert_eq!(dec.hid_frames_total, 42_000);
+        assert_eq!(dec.drivers.opus_path, snap.drivers.opus_path);
+        assert!(dec.drivers.windows_service_running);
+        assert_eq!(dec.audio_guard.channel_state, AudioChannelState::Quad4ChReady);
+        assert_eq!(dec.audio_guard.channels, 4);
+        assert_eq!(dec.audio_guard.channel_mask, SPEAKER_MASK_QUAD);
+        assert_eq!(dec.audio_guard.volume_pct, 100);
+        assert!(dec.audio_guard.is_virtual_bus);
+        assert_eq!(dec.audio_guard.restore_count, 3);
+        assert_eq!(dec.audio_guard.quad_promotions, 2);
+        assert_eq!(dec.audio_guard.last_action, snap.audio_guard.last_action);
+    }
+
+    #[test]
+    fn polling_rate_meter_measures_250_500_1000hz_and_decays_to_zero() {
+        for (target_hz, step_us) in [(250u16, 4_000u64), (500u16, 2_000u64), (1000u16, 1_000u64)] {
+            let mut meter = PollingRateMeter::with_default_window();
+            let mut hz = 0u16;
+            let mut t = 1_000_000u64;
+            for _ in 0..250 {
+                hz = meter.record_at(t);
+                t += step_us;
+            }
+            assert!(
+                (hz as i32 - target_hz as i32).abs() <= 2,
+                "expected ~{target_hz} Hz, got {hz} Hz"
+            );
+            // After 600 ms of idle silence, sliding window evicts stale samples -> 0 Hz
+            assert_eq!(meter.rate_hz_at(t + 600_000), 0);
+        }
+    }
+
+    #[test]
+    fn high_priority_hid_reader_forwards_usbip_in_instantly_and_feeds_0xd4_mic() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        struct NullBtSink;
+        impl BtOutputSink for NullBtSink {
+            fn write_report(&mut self, _data: &[u8]) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        // Mock physical DualSense stream emitting 500 Hz BT 0x31 gamepad frames + 0xD4 mic frames
+        struct MockBtHidSource {
+            tick: u64,
+        }
+        impl HidInputSource for MockBtHidSource {
+            fn read_report_timeout(&mut self, buf: &mut [u8], _timeout_ms: u32) -> Result<usize, String> {
+                std::thread::sleep(Duration::from_millis(2));
+                self.tick += 1;
+                if self.tick % 5 == 0 {
+                    // Emit authentic 78B BT 0x31 with 0xD4 wireless mic Opus uplink sub-packet
+                    let mut pkt = [0u8; BT_FULL_REPORT_LEN];
+                    pkt[0] = 0x31;
+                    pkt[1] = 0x20; // low nibble != 0x01
+                    pkt[3] = MIC_SUBPACKET_TAG;
+                    pkt[4] = 0xF8;
+                    pkt[5] = (self.tick & 0xFF) as u8;
+                    let crc = crc32_with_prefix(CRC_SEED_BT_INPUT, &pkt[..74]);
+                    pkt[74..78].copy_from_slice(&crc.to_le_bytes());
+                    buf[..BT_FULL_REPORT_LEN].copy_from_slice(&pkt);
+                    Ok(BT_FULL_REPORT_LEN)
+                } else {
+                    // Emit authentic 78B BT 0x31 gamepad report with dynamic LX and 85% charging battery
+                    let mut pkt = [0u8; BT_FULL_REPORT_LEN];
+                    pkt[0] = 0x31;
+                    pkt[1] = (((self.tick & 0x0F) as u8) << 4) | 0x01;
+                    pkt[2] = ((self.tick * 7) & 0xFF) as u8; // dynamic LX
+                    pkt[6] = 0xAA; // LT
+                    pkt[9] = 0x28; // Cross + neutral hat
+                    pkt[54] = 0x18; // charging (status=1), level=8 => 85%
+                    let crc = crc32_with_prefix(CRC_SEED_BT_INPUT, &pkt[..74]);
+                    pkt[74..78].copy_from_slice(&crc.to_le_bytes());
+                    buf[..BT_FULL_REPORT_LEN].copy_from_slice(&pkt);
+                    Ok(BT_FULL_REPORT_LEN)
+                }
+            }
+        }
+
+        let pacer = BluetoothPacer::start(
+            Box::new(NullBtSink),
+            Box::new(MockOpusCodec::new()),
+            Box::new(MockOpusCodec::new()),
+            None,
+            PacerConfig {
+                allow_bt_mic: true,
+                hidhide_active: true,
+                ..PacerConfig::default()
+            },
+        )
+        .expect("pacer start");
+        pacer.set_mic_streaming(true);
+
+        let srv = UsbipCompositeServer::start(
+            ControllerModel::DualSense,
+            0,
+            Some(pacer.control_handle()),
+        )
+        .expect("usbip server start");
+        let addr = format!("127.0.0.1:{}", srv.port());
+
+        // Start dedicated high-priority physical HID reader wired directly to USB/IP & Pacer
+        let reader = PhysicalHidReader::start(
+            Box::new(MockBtHidSource { tick: 0 }),
+            Some(srv.input_handle()),
+            Some(pacer.control_handle()),
+        )
+        .expect("PhysicalHidReader start");
+
+        // Import virtual DualSense over real loopback TCP & pull multiple live HID Interrupt IN frames
+        let mut c = TcpStream::connect(&addr).unwrap();
+        c.set_nodelay(true).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        c.write_all(&UsbipOpHeader::new(OP_REQ_IMPORT, 0).encode()).unwrap();
+        let mut busid = [0u8; 32];
+        busid[..3].copy_from_slice(b"1-1");
+        c.write_all(&busid).unwrap();
+        let mut rep = [0u8; 8 + USBIP_USB_DEVICE_WIRE_LEN];
+        c.read_exact(&mut rep).unwrap();
+
+        let devid = srv.identity().devid();
+        let mut received_valid_frames = 0u32;
+        let t_start = Instant::now();
+        for seq in 1u32..=12 {
+            let cmd = UsbipCmdSubmit {
+                basic: UsbipHeaderBasic {
+                    command: USBIP_CMD_SUBMIT,
+                    seqnum: seq,
+                    devid,
+                    direction: USBIP_DIR_IN,
+                    ep: EP_HID_INT_IN,
+                },
+                transfer_flags: 0,
+                transfer_buffer_length: 64,
+                start_frame: 0,
+                number_of_packets: -1,
+                interval: 1,
+                setup: [0; 8],
+            };
+            c.write_all(&cmd.encode()).unwrap();
+            let mut ret_raw = [0u8; USBIP_HEADER_LEN];
+            c.read_exact(&mut ret_raw).unwrap();
+            let ret = UsbipRetSubmit::decode(&ret_raw);
+            assert_eq!(ret.status, 0);
+            assert_eq!(ret.actual_length, 64);
+            let mut payload = [0u8; 64];
+            c.read_exact(&mut payload).unwrap();
+            assert_eq!(payload[0], 0x01);
+            if payload[5] == 0xAA && payload[8] == 0x28 {
+                received_valid_frames += 1;
+            }
+        }
+        let elapsed_ms = t_start.elapsed().as_millis();
+        assert!(received_valid_frames >= 6, "expected live forwarded gamepad frames, got {received_valid_frames}");
+        assert!(elapsed_ms < 500, "instant wakeup forwarding must be fast, took {elapsed_ms} ms");
+
+        // Let sliding-window polling meter accumulate enough span and verify telemetry + 0xD4 mic direct feed
+        std::thread::sleep(Duration::from_millis(60));
+        let tel = reader.telemetry();
+        assert!(tel.frames_total >= 15, "frames_total={}", tel.frames_total);
+        assert!(tel.mic_frames_total >= 3, "mic_frames_total={}", tel.mic_frames_total);
+        assert!(tel.polling_hz > 50, "expected real-time polling_hz > 50, got {}", tel.polling_hz);
+        assert_eq!(tel.battery_pct, Some(85));
+        assert!(tel.charging);
+        assert!(!tel.io_error);
+
+        let psnap = pacer.snapshot();
+        assert!(psnap.mic_packets >= 3, "0xD4 mic packets must feed BluetoothPacer directly");
+        assert!(psnap.mic_decoded >= 3, "0xD4 mic packets must decode immediately");
+
+        reader.set_targets(None, None);
+        drop(reader);
+    }
+
+    #[test]
+    fn audio_guard_waveformat_vid_pid_and_anti_hijack_logic() {
+        // 1. Exact 40-byte WAVEFORMATEXTENSIBLE construction (Quad 48kHz 16-bit PCM & 32-bit Float)
+        let pcm_quad = WaveFormatExtensible::quad_48khz_16bit_pcm();
+        let pcm_bytes = pcm_quad.to_bytes();
+        assert_eq!(pcm_bytes.len(), 40);
+        let parsed_pcm = parse_wave_format(&pcm_bytes).expect("parse 40B PCM Quad");
+        assert_eq!(parsed_pcm.format_tag, WAVE_FORMAT_EXTENSIBLE);
+        assert_eq!(parsed_pcm.channels, 4);
+        assert_eq!(parsed_pcm.sample_rate, 48_000);
+        assert_eq!(parsed_pcm.bits_per_sample, 16);
+        assert_eq!(parsed_pcm.cb_size, 22);
+        assert_eq!(parsed_pcm.valid_bits, 16);
+        assert_eq!(parsed_pcm.channel_mask, SPEAKER_MASK_QUAD);
+        assert_eq!(parsed_pcm.sub_format, KSDATAFORMAT_SUBTYPE_PCM);
+        assert!(parsed_pcm.is_quad_48k_ready());
+        assert_eq!(parsed_pcm.channel_state(), AudioChannelState::Quad4ChReady);
+
+        let flt_quad = WaveFormatExtensible::quad_48khz_32bit_float();
+        let parsed_flt = parse_wave_format(&flt_quad.to_bytes()).expect("parse 40B Float Quad");
+        assert_eq!(parsed_flt.channels, 4);
+        assert_eq!(parsed_flt.bits_per_sample, 32);
+        assert_eq!(parsed_flt.channel_mask, SPEAKER_MASK_QUAD);
+        assert_eq!(parsed_flt.sub_format, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
+        assert!(parsed_flt.is_quad_48k_ready());
+
+        // 18-byte 2ch Stereo PCM must report Stereo2Ch (needs promotion)
+        let mut stereo18 = [0u8; 18];
+        stereo18[0..2].copy_from_slice(&WAVE_FORMAT_PCM.to_le_bytes());
+        stereo18[2..4].copy_from_slice(&2u16.to_le_bytes());
+        stereo18[4..8].copy_from_slice(&48_000u32.to_le_bytes());
+        stereo18[14..16].copy_from_slice(&16u16.to_le_bytes());
+        let parsed_st = parse_wave_format(&stereo18).expect("parse 18B Stereo");
+        assert_eq!(parsed_st.channels, 2);
+        assert_eq!(parsed_st.channel_mask, SPEAKER_MASK_STEREO);
+        assert!(!parsed_st.is_quad_48k_ready());
+        assert_eq!(parsed_st.channel_state(), AudioChannelState::Stereo2Ch);
+        assert!(parse_wave_format(&stereo18[..10]).is_none());
+
+        // 2. VID_054C & PID_0CE6/0DF2 + virtual usbip-win2 bus matching
+        assert_eq!(
+            match_dualsense_vid_pid(r"USB\VID_054C&PID_0CE6&MI_00\6&1A2B3C&0&0000"),
+            Some(ControllerModel::DualSense)
+        );
+        assert_eq!(
+            match_dualsense_vid_pid(r"usb\vid_054c&pid_0df2&mi_00\7&99"),
+            Some(ControllerModel::DualSenseEdge)
+        );
+        assert_eq!(match_dualsense_vid_pid(r"HDAUDIO\FUNC_01&VEN_10EC&DEV_0897"), None);
+
+        let virt_match = classify_audio_endpoint(
+            "Speakers (2- Wireless Controller)",
+            &[
+                r"USB\VID_054C&PID_0DF2&MI_00\7&12345&0&0000".into(),
+                r"USB\VID_054C&PID_0DF2\DFNATIVE0002".into(),
+                r"ROOT\USBIP_WIN2\0000".into(),
+            ],
+        );
+        assert!(virt_match.is_dualsense);
+        assert_eq!(virt_match.model, Some(ControllerModel::DualSenseEdge));
+        assert!(virt_match.is_virtual_bus);
+
+        let phys_match = classify_audio_endpoint(
+            "Speakers (Wireless Controller)",
+            &[
+                r"USB\VID_054C&PID_0CE6&MI_00\6&12345&0&0000".into(),
+                r"PCI\VEN_8086&DEV_A36D\3&11583659&0&A0".into(),
+            ],
+        );
+        assert!(phys_match.is_dualsense);
+        assert_eq!(phys_match.model, Some(ControllerModel::DualSense));
+        assert!(!phys_match.is_virtual_bus);
+
+        let realtek = classify_audio_endpoint(
+            "Speakers (Realtek(R) Audio)",
+            &[r"HDAUDIO\FUNC_01&VEN_10EC&DEV_1220".into()],
+        );
+        assert!(!realtek.is_dualsense);
+        assert!(!realtek.is_virtual_bus);
+
+        // 3. Anti-Hijack default endpoint snapshot & selective restore planning
+        let mut saved = DefaultAudioSnapshot::default();
+        saved.render.console = "{0.0.0.00000000}.{realtek-spk}".into();
+        saved.render.multimedia = "{0.0.0.00000000}.{realtek-spk}".into();
+        saved.render.communications = "{0.0.0.00000000}.{headset-comm}".into();
+        saved.capture.console = "{0.0.1.00000000}.{yeti-mic}".into();
+        saved.capture.multimedia = "{0.0.1.00000000}.{yeti-mic}".into();
+        saved.capture.communications = "{0.0.1.00000000}.{yeti-mic}".into();
+
+        let mut hijacked = saved.clone();
+        hijacked.render.console = "{0.0.0.00000000}.{dualsense-virt-spk}".into();
+        hijacked.render.multimedia = "{0.0.0.00000000}.{dualsense-virt-spk}".into();
+        hijacked.capture.communications = "{0.0.1.00000000}.{dualsense-virt-mic}".into();
+
+        let is_ds = |id: &str| id.contains("dualsense");
+        let plan = plan_anti_hijack_restores(&saved, &hijacked, is_ds);
+        assert_eq!(plan.total(), 3);
+        assert_eq!(
+            plan.render_restores,
+            vec![
+                (AudioRole::Console, "{0.0.0.00000000}.{realtek-spk}".into()),
+                (AudioRole::Multimedia, "{0.0.0.00000000}.{realtek-spk}".into()),
+            ]
+        );
+        assert_eq!(
+            plan.capture_restores,
+            vec![(
+                AudioRole::Communications,
+                "{0.0.1.00000000}.{yeti-mic}".into()
+            )]
+        );
+
+        // When user switches to another non-DualSense device manually, Anti-Hijack MUST NOT interfere!
+        let mut user_switched = saved.clone();
+        user_switched.render.console = "{0.0.0.00000000}.{hdmi-monitor}".into();
+        assert!(plan_anti_hijack_restores(&saved, &user_switched, is_ds).is_empty());
+
+        // 4. Safe 100% read-only live COM inspection smoke (never mutates OS audio endpoints!)
+        let _ro = AudioGuard::new().inspect_readonly();
+    }
+
+    #[test]
+    fn windows_service_scm_cmdline_and_sid_sddl_builder() {
+        let exe = Path::new(r"C:\Program Files\DualFusion Native\dualfusion-native.exe");
+        let sid = "S-1-5-21-1234567890-2345678901-3456789012-1001";
+        assert!(is_valid_windows_sid(sid));
+        assert!(!is_valid_windows_sid("S-1-5-21-1001; rm -rf /"));
+        assert!(!is_valid_windows_sid("invalid-sid"));
+
+        assert_eq!(
+            build_service_binary_path(exe, Some(sid)),
+            format!(r#""C:\Program Files\DualFusion Native\dualfusion-native.exe" --service --pipe-user-sid {sid}"#)
+        );
+        assert_eq!(
+            build_service_binary_path(exe, None),
+            r#""C:\Program Files\DualFusion Native\dualfusion-native.exe" --service"#
+        );
+        assert_eq!(
+            build_service_binary_path(exe, Some("bad sid")),
+            r#""C:\Program Files\DualFusion Native\dualfusion-native.exe" --service"#
+        );
+
+        // LocalSystem service SDDL grants SY + BA Full Access and interactive user SID R/W
+        let svc_sddl = build_pipe_sddl_for_sid("S-1-5-18", Some(sid));
+        assert_eq!(
+            svc_sddl,
+            format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{sid})")
+        );
+
+        // Read-only SCM query never modifies registered Windows services
+        let _state = query_windows_service_state();
+    }
+
+    #[test]
+    fn opus_dll_multipath_discovery_order_and_dedup() {
+        let paths = build_candidate_opus_paths(
+            Some(r"D:\custom\my_opus.dll"),
+            Some(Path::new(r"D:\app")),
+            Some(Path::new(r"D:\work")),
+            Some(r"C:\Users\Demo\AppData\Local"),
+        );
+        let strs: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        assert_eq!(strs[0], r"D:\custom\my_opus.dll");
+        assert_eq!(strs[1], r"D:\app\opus.dll");
+        assert_eq!(strs[2], r"D:\app\libopus-0.dll");
+        assert_eq!(strs[3], r"D:\work\opus.dll");
+        assert_eq!(strs[4], r"D:\work\libopus-0.dll");
+        assert_eq!(
+            strs[5],
+            r"C:\Users\Demo\AppData\Local\Programs\DualFusion\opus.dll"
+        );
+        assert_eq!(
+            strs[6],
+            r"C:\Users\Demo\AppData\Local\Programs\DualFusion\libopus-0.dll"
+        );
+        assert_eq!(strs[7], "opus.dll");
+        assert_eq!(strs[8], "libopus-0.dll");
+
+        // Directory override expands to opus.dll & libopus-0.dll, and duplicate exe_dir == cwd deduplicates
+        let dir_paths = build_candidate_opus_paths(
+            Some(r"D:\opus_dir"),
+            Some(Path::new(r"D:\same")),
+            Some(Path::new(r"D:\same")),
+            None,
+        );
+        let dstrs: Vec<String> = dir_paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        assert_eq!(dstrs[0], r"D:\opus_dir\opus.dll");
+        assert_eq!(dstrs[1], r"D:\opus_dir\libopus-0.dll");
+        assert_eq!(
+            dstrs.iter().filter(|s| s.eq_ignore_ascii_case(r"D:\same\opus.dll")).count(),
+            1
+        );
     }
 }

@@ -2,6 +2,8 @@
 //! Supports Per-Monitor HiDPI, hover states, mode switching, BT full-feature controls,
 //! 3-step First-Time Bluetooth Onboarding Wizard, and driver stack diagnostics.
 
+use std::sync::{Arc, Mutex};
+
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -24,10 +26,14 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
+use dualfusion_core::audio_guard::AudioChannelState;
 use dualfusion_core::bluetooth::{open_windows_bluetooth_settings, OnboardingStep};
 use dualfusion_core::protocol::{BtAudioRoute, OutputMode, Transport};
 use dualfusion_core::service::{
-    EngineController, EngineRunMode, EngineSnapshot, ServiceCommand, SERVICE_PIPE_NAME,
+    current_user_sid_string, install_windows_service, is_process_elevated,
+    query_windows_service_state, run_self_elevated_action, start_windows_service,
+    stop_windows_service, uninstall_windows_service, EngineController, EngineRunMode,
+    EngineSnapshot, ServiceCommand, SERVICE_PIPE_NAME, WINDOWS_SERVICE_NAME,
 };
 use dualfusion_core::usbip::{
     open_hidhide_install_guide, open_usbip_install_guide, open_vigem_install_guide, DriverState,
@@ -58,6 +64,12 @@ pub enum UiAction {
     InstallUsbip,
     InstallHidHide,
     InstallVigem,
+    AudioGuardPromoteQuad,
+    AudioGuardRestoreDefaults,
+    ServiceInstall,
+    ServiceStart,
+    ServiceStop,
+    ServiceUninstall,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -123,6 +135,7 @@ pub struct Direct2dUi {
     hover_pos: Option<(f32, f32)>,
     hit_regions: Vec<HitRegion>,
     dpi_scale: f32,
+    service_feedback: Arc<Mutex<String>>,
 }
 
 impl Direct2dUi {
@@ -156,8 +169,9 @@ impl Direct2dUi {
             fmt_center_bold,
             active_tab: UiTab::Dashboard,
             hover_pos: None,
-            hit_regions: Vec::with_capacity(32),
+            hit_regions: Vec::with_capacity(48),
             dpi_scale: dpi_scale.max(1.0),
+            service_feedback: Arc::new(Mutex::new(String::new())),
         })
     }
 
@@ -248,8 +262,72 @@ impl Direct2dUi {
             UiAction::InstallVigem => {
                 let _ = open_vigem_install_guide();
             }
+            UiAction::AudioGuardPromoteQuad => {
+                host.send(ServiceCommand::AudioGuardPromoteQuad);
+            }
+            UiAction::AudioGuardRestoreDefaults => {
+                host.send(ServiceCommand::AudioGuardRestoreDefaults);
+            }
+            UiAction::ServiceInstall
+            | UiAction::ServiceStart
+            | UiAction::ServiceStop
+            | UiAction::ServiceUninstall => {
+                self.dispatch_service_lifecycle_action(action);
+                host.send(ServiceCommand::RefreshEnvironment);
+            }
         }
         true
+    }
+
+    fn dispatch_service_lifecycle_action(&self, action: UiAction) {
+        let feedback = Arc::clone(&self.service_feedback);
+        let (flag, label) = match action {
+            UiAction::ServiceInstall => ("--install-service", "安装免 UAC 后台服务"),
+            UiAction::ServiceStart => ("--start-service", "启动后台服务"),
+            UiAction::ServiceStop => ("--stop-service", "停止后台服务"),
+            UiAction::ServiceUninstall => ("--uninstall-service", "卸载后台服务"),
+            _ => return,
+        };
+        if let Ok(mut g) = feedback.lock() {
+            *g = format!("正在执行：{label}…");
+        }
+        let user_sid = current_user_sid_string().ok();
+        let _ = std::thread::Builder::new()
+            .name("dualfusion-scm-ui".into())
+            .spawn(move || {
+                let outcome = if is_process_elevated() {
+                    match action {
+                        UiAction::ServiceInstall => std::env::current_exe()
+                            .map_err(|e| format!("获取路径失败：{e}"))
+                            .and_then(|exe| install_windows_service(&exe, user_sid.as_deref())),
+                        UiAction::ServiceStart => start_windows_service(),
+                        UiAction::ServiceStop => stop_windows_service(),
+                        UiAction::ServiceUninstall => uninstall_windows_service(),
+                        _ => Err("未知服务操作".into()),
+                    }
+                } else {
+                    let mut params = format!("{flag} --no-elevate");
+                    if action == UiAction::ServiceInstall {
+                        if let Some(ref sid) = user_sid {
+                            params.push_str(&format!(" --pipe-user-sid {sid}"));
+                        }
+                    }
+                    match run_self_elevated_action(&params) {
+                        Ok(0) => Ok(format!(
+                            "已完成{label}（当前：{}）",
+                            query_windows_service_state().label_zh()
+                        )),
+                        Ok(code) => Err(format!("{label}失败（退出码 {code}）")),
+                        Err(e) => Err(e),
+                    }
+                };
+                if let Ok(mut g) = feedback.lock() {
+                    *g = match outcome {
+                        Ok(msg) => msg,
+                        Err(err) => err,
+                    };
+                }
+            });
     }
 
     pub fn resize(&mut self, width_px: u32, height_px: u32) {
@@ -400,9 +478,21 @@ impl Direct2dUi {
                 .map(|m| m.display_name())
                 .unwrap_or("DualSense");
             let bus = match snap.transport {
-                Some(Transport::Bluetooth) => "蓝牙 0x31 扩展模式",
-                Some(Transport::Usb) => "USB 有线高速模式",
-                None => "已连接",
+                Some(Transport::Bluetooth) => {
+                    if snap.polling_hz > 0 {
+                        format!("蓝牙 · {} Hz", snap.polling_hz)
+                    } else {
+                        "蓝牙 0x31 扩展模式".to_string()
+                    }
+                }
+                Some(Transport::Usb) => {
+                    if snap.polling_hz > 0 {
+                        format!("USB · {} Hz", snap.polling_hz)
+                    } else {
+                        "USB 有线高速模式".to_string()
+                    }
+                }
+                None => "已连接".to_string(),
             };
             format!("{m}  ·  {bus}")
         } else {
@@ -418,16 +508,17 @@ impl Direct2dUi {
         );
 
         let sub_text = format!(
-            "当前模式：{}  |  {}  |  起搏器：{}（31:{} · 32:{} · 36:{} · 39:{} · 麦:{}）",
+            "模式：{}  |  {}  |  声卡：{}  |  起搏器：{}（31:{} · 32:{} · 36:{} · 39:{}）",
             snap.config.output_mode.label_zh(),
             if snap.hidhide_active {
                 "HidHide 隐藏中"
             } else {
                 "HidHide 未接管"
             },
+            snap.audio_guard.channel_state.label_zh(),
             if snap.pacer.active {
                 if snap.pacer.high_res_timer {
-                    "高分辨率运行中"
+                    "高分辨率"
                 } else {
                     "运行中"
                 }
@@ -438,7 +529,6 @@ impl Direct2dUi {
             snap.pacer.packets_32,
             snap.pacer.packets_36,
             snap.pacer.packets_39,
-            snap.pacer.mic_packets,
         );
         draw_text(
             &rt,
@@ -774,6 +864,56 @@ impl Direct2dUi {
             rect: cta,
             action: UiAction::SelectTab(UiTab::BluetoothGuide),
         });
+
+        // Live telemetry footer strip (polling Hz, AudioGuard, Opus & Engine Mode)
+        let foot = rect(pad, row2_top + 304.0, pad + content_w, row2_top + 350.0);
+        fill_round(rt, brush, foot, 12.0, PALETTE.card);
+        stroke_round(rt, brush, foot, 12.0, PALETTE.border, 1.0);
+        let rate_str = if snap.polling_hz > 0 {
+            format!("{} Hz ({} 帧)", snap.polling_hz, snap.hid_frames_total)
+        } else {
+            "待机 0 Hz".to_string()
+        };
+        let opus_str = if snap.drivers.opus_available {
+            snap.drivers.opus_version.as_str()
+        } else {
+            "未加载 (0x32 触觉)"
+        };
+        draw_text(
+            rt,
+            brush,
+            &self.fmt_small,
+            &format!(
+                "实时回报率：{rate_str}   |   音频护航：{}（防劫持还原 {} 次）   |   Opus：{opus_str}",
+                snap.audio_guard.channel_state.label_zh(),
+                snap.audio_guard.restore_count,
+            ),
+            rect(foot.left + 16.0, foot.top + 8.0, foot.right - 16.0, foot.top + 25.0),
+            PALETTE.cyan,
+        );
+        draw_text(
+            rt,
+            brush,
+            &self.fmt_small,
+            &format!(
+                "引擎模式：{}   |   后台服务：{}   |   USB/IP：{}",
+                snap.engine_mode.label_zh(),
+                if snap.drivers.windows_service_running {
+                    "DualFusionNativeSvc 运行中"
+                } else if snap.drivers.windows_service_installed {
+                    "已安装(已停止)"
+                } else {
+                    "未安装"
+                },
+                if snap.usbip.running {
+                    format!("127.0.0.1:{} (HID IN {})", snap.usbip.port, snap.usbip.hid_in_reports)
+                } else {
+                    "待机".to_string()
+                }
+            ),
+            rect(foot.left + 16.0, foot.top + 25.0, foot.right - 16.0, foot.bottom - 4.0),
+            PALETTE.text_muted,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -977,32 +1117,38 @@ impl Direct2dUi {
         hover: Option<(f32, f32)>,
         snap: &EngineSnapshot,
     ) {
-        let rows = [
+        let opus_desc = if snap.drivers.opus_available {
+            let short_path = shorten_path(&snap.drivers.opus_path, 54);
+            format!(
+                "已加载 {} · 路径：{short_path}",
+                snap.drivers.opus_version
+            )
+        } else {
+            "自动探测同目录 / 工作目录 / %LOCALAPPDATA%\\Programs\\DualFusion\\opus.dll / DUALFUSION_OPUS_DLL".to_string()
+        };
+
+        let rows: [(&str, String, DriverState, Option<(&str, UiAction)>); 4] = [
             (
                 "usbip-win2 复合虚拟 USB 驱动",
-                "蓝牙 4ch 声学触觉 (0x32) 与 Opus 扬声器/无线麦 (0x36/0xD4) 复合设备通道",
+                "蓝牙 4ch 声学触觉 (0x32) 与 Opus 扬声器/无线麦 (0x36/0x39/0xD4) 复合设备通道".into(),
                 snap.drivers.usbip_win2,
                 Some(("安装引导", UiAction::InstallUsbip)),
             ),
             (
                 "HidHide 内核过滤驱动 (\\\\.\\HidHide)",
-                "虚拟模式下隐藏实体 DualSense 防止双输入，自带独立守护进程防崩溃锁死",
+                "虚拟模式下隐藏实体手柄防双输入，独立崩溃守护自动恢复".into(),
                 snap.drivers.hidhide,
                 Some(("安装引导", UiAction::InstallHidHide)),
             ),
             (
                 "ViGEmBus 虚拟手柄总线驱动",
-                "提供兼容层虚拟 Xbox 360 (XInput) 与 DualShock 4 扩展输出",
+                "提供兼容层虚拟 Xbox 360 (XInput) 与 DualShock 4 扩展输出".into(),
                 snap.drivers.vigembus,
                 Some(("安装引导", UiAction::InstallVigem)),
             ),
             (
                 "libopus 动态音频编解码库 (opus.dll)",
-                if snap.drivers.opus_available {
-                    "已动态加载 libopus，蓝牙 0x36 48kHz 160kbps CBR 音频与 0xD4 无线麦就绪"
-                } else {
-                    "未检测到 opus.dll（可选），蓝牙模式将自动无感降级为 0x32 高清声学触觉"
-                },
+                opus_desc,
                 if snap.drivers.opus_available {
                     DriverState::Running
                 } else {
@@ -1014,76 +1160,177 @@ impl Direct2dUi {
 
         let mut y = top;
         for (title, desc, state, btn_opt) in rows {
-            let card = rect(pad, y, pad + content_w, y + 72.0);
-            fill_round(rt, brush, card, 12.0, PALETTE.card);
-            stroke_round(rt, brush, card, 12.0, PALETTE.border, 1.0);
+            let card = rect(pad, y, pad + content_w, y + 52.0);
+            fill_round(rt, brush, card, 10.0, PALETTE.card);
+            stroke_round(rt, brush, card, 10.0, PALETTE.border, 1.0);
 
             draw_text(
                 rt,
                 brush,
-                &self.fmt_section,
+                &self.fmt_body,
                 title,
-                rect(pad + 18.0, y + 10.0, pad + content_w - 230.0, y + 32.0),
+                rect(pad + 14.0, y + 6.0, pad + content_w - 220.0, y + 25.0),
                 PALETTE.text,
             );
             draw_text(
                 rt,
                 brush,
                 &self.fmt_small,
-                desc,
-                rect(pad + 18.0, y + 36.0, pad + content_w - 230.0, y + 64.0),
+                &desc,
+                rect(pad + 14.0, y + 26.0, pad + content_w - 220.0, y + 48.0),
                 PALETTE.text_muted,
             );
 
-            // Status pill
-            let pill = rect(pad + content_w - 216.0, y + 20.0, pad + content_w - 118.0, y + 52.0);
+            let pill = rect(pad + content_w - 208.0, y + 11.0, pad + content_w - 110.0, y + 41.0);
             let col = match state {
                 DriverState::Running => PALETTE.emerald,
                 DriverState::InstalledStopped => PALETTE.cyan,
                 DriverState::NotInstalled => PALETTE.amber,
             };
-            fill_round(rt, brush, pill, 8.0, PALETTE.bg);
-            stroke_round(rt, brush, pill, 8.0, col, 1.2);
+            fill_round(rt, brush, pill, 7.0, PALETTE.bg);
+            stroke_round(rt, brush, pill, 7.0, col, 1.1);
             draw_text(rt, brush, &self.fmt_center, state.label_zh(), pill, col);
 
             if let Some((btn_label, act)) = btn_opt {
-                let b = rect(pad + content_w - 108.0, y + 20.0, pad + content_w - 16.0, y + 52.0);
+                let b = rect(pad + content_w - 100.0, y + 11.0, pad + content_w - 14.0, y + 41.0);
                 fill_round(
                     rt,
                     brush,
                     b,
-                    8.0,
+                    7.0,
                     if point_in(hover, b) { PALETTE.accent_hover } else { PALETTE.pill_bg },
                 );
-                stroke_round(rt, brush, b, 8.0, PALETTE.border, 1.0);
+                stroke_round(rt, brush, b, 7.0, PALETTE.border, 1.0);
                 draw_text(rt, brush, &self.fmt_center, btn_label, b, PALETTE.text);
                 self.hit_regions.push(HitRegion { rect: b, action: act });
             }
 
-            y += 82.0;
+            y += 58.0;
         }
 
-        // Decoupled Engine/Service info footer
-        let svc_card = rect(pad, y + 4.0, pad + content_w, y + 76.0);
-        fill_round(rt, brush, svc_card, 12.0, PALETTE.card_elevated);
-        stroke_round(rt, brush, svc_card, 12.0, PALETTE.border, 1.0);
+        // ==================== AudioGuard Native CoreAudio COM Card ====================
+        let ag_card = rect(pad, y + 4.0, pad + content_w, y + 96.0);
+        fill_round(rt, brush, ag_card, 12.0, PALETTE.card);
+        stroke_round(rt, brush, ag_card, 12.0, PALETTE.border, 1.0);
+
         draw_text(
             rt,
             brush,
             &self.fmt_section,
-            "引擎 / UI 彻底解耦 · 支持无 UAC 后台 Windows Service 架构",
-            rect(pad + 18.0, svc_card.top + 10.0, pad + content_w - 130.0, svc_card.top + 32.0),
+            "AudioGuard 原生 Win32 COM 音频护航（防默认声卡劫持 + 4ch Quad 0x33）",
+            rect(pad + 14.0, ag_card.top + 8.0, pad + content_w - 140.0, ag_card.top + 28.0),
             PALETTE.cyan,
+        );
+
+        let ch_col = match snap.audio_guard.channel_state {
+            AudioChannelState::Quad4ChReady => PALETTE.emerald,
+            AudioChannelState::Stereo2Ch => PALETTE.amber,
+            AudioChannelState::NotMounted => PALETTE.text_muted,
+        };
+        let ch_pill = rect(pad + content_w - 126.0, ag_card.top + 7.0, pad + content_w - 14.0, ag_card.top + 31.0);
+        fill_round(rt, brush, ch_pill, 7.0, PALETTE.bg);
+        stroke_round(rt, brush, ch_pill, 7.0, ch_col, 1.1);
+        draw_text(
+            rt,
+            brush,
+            &self.fmt_center,
+            snap.audio_guard.channel_state.label_zh(),
+            ch_pill,
+            ch_col,
+        );
+
+        let def_render = if snap.audio_guard.default_render_name.is_empty() {
+            "未知".to_string()
+        } else {
+            shorten_path(&snap.audio_guard.default_render_name, 26)
+        };
+        let ag_line1 = format!(
+            "默认播放：{def_render}  |  DualSense 音量：{}%  |  防劫持还原：{} 次  |  4ch 升格：{} 次",
+            snap.audio_guard.volume_pct,
+            snap.audio_guard.restore_count,
+            snap.audio_guard.quad_promotions,
         );
         draw_text(
             rt,
             brush,
             &self.fmt_small,
-            &format!(
-                "IPC：{SERVICE_PIPE_NAME}  |  运行模式：{}{}  |  USB/IP：{}",
+            &ag_line1,
+            rect(pad + 14.0, ag_card.top + 34.0, pad + content_w - 252.0, ag_card.top + 54.0),
+            PALETTE.text,
+        );
+
+        let ag_line2 = if !snap.audio_guard.last_action.is_empty() {
+            snap.audio_guard.last_action.clone()
+        } else if snap.audio_guard.policy_config_available {
+            "IPolicyConfig COM 就绪：挂载虚拟 DualSense 时自动锁定原默认声卡并升格 48kHz 4ch Quad (0x33)".into()
+        } else {
+            "CoreAudio 只读检测完成（挂载虚拟 DualSense 后可点击右侧触发 4ch Quad 或恢复默认声卡）".into()
+        };
+        draw_text(
+            rt,
+            brush,
+            &self.fmt_small,
+            &ag_line2,
+            rect(pad + 14.0, ag_card.top + 56.0, pad + content_w - 252.0, ag_card.bottom - 6.0),
+            PALETTE.text_muted,
+        );
+
+        let btn_quad = rect(pad + content_w - 244.0, ag_card.top + 44.0, pad + content_w - 130.0, ag_card.bottom - 12.0);
+        let btn_rest = rect(pad + content_w - 122.0, ag_card.top + 44.0, pad + content_w - 14.0, ag_card.bottom - 12.0);
+        for (r, label, act) in [
+            (btn_quad, "触发 4ch Quad", UiAction::AudioGuardPromoteQuad),
+            (btn_rest, "恢复默认声卡", UiAction::AudioGuardRestoreDefaults),
+        ] {
+            fill_round(
+                rt,
+                brush,
+                r,
+                8.0,
+                if point_in(hover, r) { PALETTE.accent_hover } else { PALETTE.pill_bg },
+            );
+            stroke_round(rt, brush, r, 8.0, PALETTE.border, 1.0);
+            draw_text(rt, brush, &self.fmt_center, label, r, PALETTE.text);
+            self.hit_regions.push(HitRegion { rect: r, action: act });
+        }
+
+        // ==================== Windows Service SCM Lifecycle Card ====================
+        let svc_card = rect(pad, ag_card.bottom + 8.0, pad + content_w, ag_card.bottom + 122.0);
+        fill_round(rt, brush, svc_card, 12.0, PALETTE.card_elevated);
+        stroke_round(rt, brush, svc_card, 12.0, PALETTE.border, 1.0);
+
+        let svc_badge = if snap.drivers.windows_service_running {
+            ("运行中(免 UAC)", PALETTE.emerald)
+        } else if snap.drivers.windows_service_installed {
+            ("已安装(已停止)", PALETTE.cyan)
+        } else {
+            ("未安装", PALETTE.amber)
+        };
+        draw_text(
+            rt,
+            brush,
+            &self.fmt_section,
+            &format!("免 UAC 开机常驻后台服务 ({WINDOWS_SERVICE_NAME})"),
+            rect(pad + 14.0, svc_card.top + 8.0, pad + content_w - 150.0, svc_card.top + 28.0),
+            PALETTE.text,
+        );
+        let svc_pill = rect(pad + content_w - 134.0, svc_card.top + 7.0, pad + content_w - 14.0, svc_card.top + 31.0);
+        fill_round(rt, brush, svc_pill, 7.0, PALETTE.bg);
+        stroke_round(rt, brush, svc_pill, 7.0, svc_badge.1, 1.1);
+        draw_text(rt, brush, &self.fmt_center, svc_badge.0, svc_pill, svc_badge.1);
+
+        let feedback_msg = self
+            .service_feedback
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let svc_info = if !feedback_msg.is_empty() {
+            feedback_msg
+        } else {
+            format!(
+                "IPC：{SERVICE_PIPE_NAME}  |  模式：{}{}  |  USB/IP：{}",
                 snap.engine_mode.label_zh(),
                 if snap.engine_mode == EngineRunMode::DaemonPipe {
-                    if snap.pipe_connected { " (已在线)" } else { " (等待重连)" }
+                    if snap.pipe_connected { " (在线)" } else { " (重连中)" }
                 } else {
                     ""
                 },
@@ -1092,24 +1339,53 @@ impl Direct2dUi {
                 } else {
                     "待机".to_string()
                 }
-            ),
-            rect(pad + 18.0, svc_card.top + 36.0, pad + content_w - 130.0, svc_card.bottom - 8.0),
+            )
+        };
+        draw_text(
+            rt,
+            brush,
+            &self.fmt_small,
+            &svc_info,
+            rect(pad + 14.0, svc_card.top + 34.0, pad + content_w - 14.0, svc_card.top + 56.0),
             PALETTE.text_muted,
         );
 
-        let ref_b = rect(pad + content_w - 116.0, svc_card.top + 18.0, pad + content_w - 16.0, svc_card.bottom - 18.0);
-        fill_round(
-            rt,
-            brush,
-            ref_b,
-            9.0,
-            if point_in(hover, ref_b) { PALETTE.accent_hover } else { PALETTE.accent },
-        );
-        draw_text(rt, brush, &self.fmt_center_bold, "刷新状态", ref_b, PALETTE.text);
-        self.hit_regions.push(HitRegion {
-            rect: ref_b,
-            action: UiAction::RefreshEnv,
-        });
+        let btn_y0 = svc_card.top + 64.0;
+        let btn_y1 = svc_card.bottom - 12.0;
+        let gap = 8.0f32;
+        let svc_buttons = [
+            ("安装免 UAC 服务", UiAction::ServiceInstall, true),
+            ("启动服务", UiAction::ServiceStart, false),
+            ("停止服务", UiAction::ServiceStop, false),
+            ("卸载服务", UiAction::ServiceUninstall, false),
+            ("刷新状态", UiAction::RefreshEnv, false),
+        ];
+        let bw = (content_w - 28.0 - gap * 4.0) / 5.0;
+        for (i, (label, act, primary)) in svc_buttons.iter().enumerate() {
+            let x0 = pad + 14.0 + (i as f32) * (bw + gap);
+            let r = rect(x0, btn_y0, x0 + bw, btn_y1);
+            let hovered = point_in(hover, r);
+            let bg = if *primary {
+                if hovered { PALETTE.accent_hover } else { PALETTE.accent }
+            } else if hovered {
+                PALETTE.pill_hover
+            } else {
+                PALETTE.pill_bg
+            };
+            fill_round(rt, brush, r, 8.0, bg);
+            if !*primary {
+                stroke_round(rt, brush, r, 8.0, PALETTE.border, 1.0);
+            }
+            draw_text(
+                rt,
+                brush,
+                if *primary { &self.fmt_center_bold } else { &self.fmt_center },
+                label,
+                r,
+                PALETTE.text,
+            );
+            self.hit_regions.push(HitRegion { rect: r, action: *act });
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1149,6 +1425,16 @@ impl Direct2dUi {
             self.hit_regions.push(HitRegion { rect: r, action: act });
         }
     }
+}
+
+fn shorten_path(text: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars || max_chars < 8 {
+        return text.to_string();
+    }
+    let keep_tail = max_chars.saturating_sub(4);
+    let tail: String = chars[chars.len() - keep_tail..].iter().collect();
+    format!("…{tail}")
 }
 
 fn make_format(

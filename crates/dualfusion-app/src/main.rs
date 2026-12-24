@@ -35,15 +35,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_SYSMENU,
 };
 
+use dualfusion_core::audio_guard::AudioGuard;
 use dualfusion_core::bluetooth::open_windows_bluetooth_settings;
 use dualfusion_core::config::AppConfig;
 use dualfusion_core::hidhide::run_filter_guard_process;
 use dualfusion_core::pacer::HighResTimer;
 use dualfusion_core::protocol::{ControllerModel, OutputMode};
 use dualfusion_core::service::{
-    current_user_sid_string, is_pipe_engine_online, run_as_windows_service,
-    run_headless_engine_daemon, EngineController, EngineHost, NamedPipeServer, PipeEngineClient,
-    ServiceCommand, SERVICE_PIPE_NAME,
+    current_user_sid_string, install_windows_service, is_pipe_engine_online, is_process_elevated,
+    query_windows_service_state, run_as_windows_service, run_headless_engine_daemon,
+    run_self_elevated_action, start_windows_service, stop_windows_service,
+    uninstall_windows_service, EngineController, EngineHost, NamedPipeServer, PipeEngineClient,
+    ServiceCommand, SERVICE_PIPE_NAME, WINDOWS_SERVICE_NAME,
 };
 use dualfusion_core::usbip::{enumerate_vhci_device_paths, UsbipCompositeServer};
 
@@ -56,7 +59,7 @@ use crate::ui::Direct2dUi;
 const TIMER_REFRESH_ID: usize = 1;
 const TIMER_SMOKE_EXIT_ID: usize = 2;
 const WINDOW_LOGICAL_W: i32 = 760;
-const WINDOW_LOGICAL_H: i32 = 596;
+const WINDOW_LOGICAL_H: i32 = 648;
 
 struct AppState {
     host: EngineController,
@@ -82,14 +85,37 @@ fn main() {
         return;
     }
 
-    // 2. Native Windows Service SCM mode (`--service`)
+    // 2. Native Windows Service SCM mode (`--service [--pipe-user-sid <SID>]`)
     if args.iter().any(|a| a == "--service") {
-        if let Err(e) = run_as_windows_service() {
+        let extra_sid = args
+            .iter()
+            .position(|a| a == "--pipe-user-sid")
+            .and_then(|i| args.get(i + 1))
+            .map(|s| s.as_str());
+        if let Err(e) = run_as_windows_service(extra_sid) {
             attach_parent_console();
             eprintln!("DualFusion Native Windows Service error: {e}");
             std::process::exit(1);
         }
         return;
+    }
+
+    // 2b. Windows Service SCM lifecycle CLI (`--install-service`, `--uninstall-service`, `--start-service`, `--stop-service`)
+    if let Some(svc_flag) = args.iter().find(|a| {
+        matches!(
+            a.as_str(),
+            "--install-service" | "--uninstall-service" | "--start-service" | "--stop-service"
+        )
+    }) {
+        attach_parent_console();
+        let no_elevate = args.iter().any(|a| a == "--no-elevate");
+        let explicit_sid = args
+            .iter()
+            .position(|a| a == "--pipe-user-sid")
+            .and_then(|i| args.get(i + 1))
+            .cloned();
+        let code = handle_service_cli_action(svc_flag, explicit_sid.as_deref(), no_elevate);
+        std::process::exit(code);
     }
 
     // 3. Headless background engine daemon (`--engine-daemon`, zero GUI / zero GPU RAM)
@@ -168,6 +194,64 @@ fn main() {
     unsafe { CoUninitialize() };
     if exit_code != 0 {
         std::process::exit(exit_code);
+    }
+}
+
+fn handle_service_cli_action(flag: &str, explicit_sid: Option<&str>, no_elevate: bool) -> i32 {
+    let resolved_sid = explicit_sid
+        .map(str::to_string)
+        .or_else(|| current_user_sid_string().ok());
+
+    if !is_process_elevated() {
+        if no_elevate {
+            eprintln!("需要管理员权限以执行 {flag}。");
+            return 1;
+        }
+        let mut child_args = format!("{flag} --no-elevate");
+        if flag == "--install-service" {
+            if let Some(ref sid) = resolved_sid {
+                child_args.push_str(&format!(" --pipe-user-sid {sid}"));
+            }
+        }
+        match run_self_elevated_action(&child_args) {
+            Ok(0) => {
+                println!(
+                    "已通过管理员提权完成 {flag}（当前服务状态：{}）。",
+                    query_windows_service_state().label_zh()
+                );
+                return 0;
+            }
+            Ok(code) => {
+                eprintln!("提权执行 {flag} 返回错误码 {code}。");
+                return code as i32;
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        }
+    }
+
+    let result = match flag {
+        "--install-service" => match std::env::current_exe() {
+            Ok(exe) => install_windows_service(&exe, resolved_sid.as_deref()),
+            Err(e) => Err(format!("无法获取可执行文件路径：{e}")),
+        },
+        "--start-service" => start_windows_service(),
+        "--stop-service" => stop_windows_service(),
+        "--uninstall-service" => uninstall_windows_service(),
+        _ => Err(format!("未知服务参数：{flag}")),
+    };
+
+    match result {
+        Ok(msg) => {
+            println!("{msg}");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
     }
 }
 
@@ -676,6 +760,8 @@ fn run_self_check() {
     let sid_ok = current_user_sid_string().is_ok();
     let daemon_online = is_pipe_engine_online(SERVICE_PIPE_NAME, 50);
     let vhci_count = enumerate_vhci_device_paths().len();
+    let svc_state = query_windows_service_state();
+    let audio_readonly = AudioGuard::new().inspect_readonly();
 
     println!("=== DualFusion Native Self-Check ===");
     println!("version            : {}", dualfusion_core::version());
@@ -685,9 +771,25 @@ fn run_self_check() {
     println!("usbip_loopback_srv : {}", match usbip_ok { Some(p) => format!("OK (127.0.0.1:{p})"), None => "FAIL".into() });
     println!("usbip_win2_vhci    : {} interface(s)", vhci_count);
     println!("named_pipe_sddl    : {} (sid_ok={}, daemon_online={})", if pipe_ok { "OK" } else { "FAIL" }, sid_ok, daemon_online);
+    println!("windows_service    : {} ({:?})", WINDOWS_SERVICE_NAME, svc_state);
+    println!(
+        "audio_guard_ro     : policy_cfg={}, ds_ch={}, def_render=\"{}\", def_capture=\"{}\"",
+        audio_readonly.policy_config_available,
+        audio_readonly.channel_state.label_zh(),
+        audio_readonly.default_render_name,
+        audio_readonly.default_capture_name
+    );
     println!("bt_adapter         : {} (radio_on={}, paired_ds={})", snap.bt_env.has_adapter, snap.bt_env.radio_enabled, snap.bt_env.paired_controllers.len());
     println!("onboarding_step    : {:?}", snap.onboarding_step);
-    println!("drivers            : usbip={:?}, hidhide={:?}, vigem={:?}, opus={}", snap.drivers.usbip_win2, snap.drivers.hidhide, snap.drivers.vigembus, snap.drivers.opus_available);
+    println!(
+        "drivers            : usbip={:?}, hidhide={:?}, vigem={:?}, opus={} ({}, path=\"{}\")",
+        snap.drivers.usbip_win2,
+        snap.drivers.hidhide,
+        snap.drivers.vigembus,
+        snap.drivers.opus_available,
+        snap.drivers.opus_version,
+        snap.drivers.opus_path
+    );
     println!("cold_init_ms       : {:.2} ms", cold_init_ms);
     if let Some((ws, priv_b)) = query_process_memory_bytes() {
         println!("working_set_mb     : {:.2} MB ({} bytes)", ws as f64 / (1024.0 * 1024.0), ws);

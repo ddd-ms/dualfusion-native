@@ -10,7 +10,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -38,7 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use crate::dsp::{map_host_mic_db_to_pct, map_host_speaker_db_to_pct};
 use crate::hidhide::HidHideDriver;
-use crate::opus::probe_libopus_version;
+use crate::opus::probe_libopus_info;
 use crate::pacer::PacerHandle;
 use crate::protocol::{
     strip_to_usb_input_body63, ControllerModel, SONY_VID, USB_INPUT_REPORT_LEN,
@@ -677,6 +677,139 @@ pub struct UsbipServerStats {
     pub unlinks_handled: u64,
 }
 
+const HID_IN_RING_CAP: usize = 16;
+
+struct HidInRing {
+    slots: [[u8; USB_INPUT_REPORT_LEN]; HID_IN_RING_CAP],
+    head: usize,
+    tail: usize,
+    count: usize,
+    latest: [u8; USB_INPUT_REPORT_LEN],
+}
+
+/// Zero-allocation, lock-separated HID Interrupt IN queue with instant wakeup notification
+/// (`< 1 ms` end-to-end forwarding from the high-priority physical HID reader thread to EP `0x84`).
+pub struct HidInQueue {
+    ring: Mutex<HidInRing>,
+    cv: Condvar,
+    seq: AtomicU8,
+    pushed: AtomicU64,
+}
+
+impl HidInQueue {
+    fn new() -> Self {
+        let neutral = default_neutral_usb_input64(0);
+        Self {
+            ring: Mutex::new(HidInRing {
+                slots: [neutral; HID_IN_RING_CAP],
+                head: 0,
+                tail: 0,
+                count: 0,
+                latest: neutral,
+            }),
+            cv: Condvar::new(),
+            seq: AtomicU8::new(0),
+            pushed: AtomicU64::new(0),
+        }
+    }
+
+    /// Zero-allocation push of a 64-byte USB `0x01` gamepad input report + instant Condvar wake.
+    #[inline]
+    pub fn push_usb_report64(&self, report: &[u8; USB_INPUT_REPORT_LEN]) {
+        if let Ok(mut r) = self.ring.lock() {
+            let tail = r.tail;
+            r.slots[tail] = *report;
+            r.tail = (tail + 1) & (HID_IN_RING_CAP - 1);
+            if r.count == HID_IN_RING_CAP {
+                r.head = (r.head + 1) & (HID_IN_RING_CAP - 1);
+            } else {
+                r.count += 1;
+            }
+            r.latest = *report;
+            self.pushed.fetch_add(1, Ordering::Relaxed);
+            self.cv.notify_one();
+        }
+    }
+
+    /// Zero-allocation conversion of a physical USB `0x01` (64B) or BT `0x31` (78B) report into
+    /// a 64-byte USB `0x01` report pushed atomically to EP `0x84` with instant wake.
+    #[inline]
+    pub fn push_physical_raw(&self, raw: &[u8], edge: bool) -> bool {
+        let next_seq = self.seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let Some(body63) = strip_to_usb_input_body63(raw, next_seq, edge) else {
+            return false;
+        };
+        let mut usb64 = [0u8; USB_INPUT_REPORT_LEN];
+        usb64[0] = 0x01;
+        usb64[1..USB_INPUT_REPORT_LEN].copy_from_slice(&body63);
+        self.push_usb_report64(&usb64);
+        true
+    }
+
+    /// Pops the next queued 64B report immediately, or blocks up to `timeout` until woken by a push.
+    fn pop_or_wait(&self, timeout: Duration) -> [u8; USB_INPUT_REPORT_LEN] {
+        let mut guard = match self.ring.lock() {
+            Ok(g) => g,
+            Err(poison) => poison.into_inner(),
+        };
+        if guard.count == 0 {
+            guard = match self.cv.wait_timeout(guard, timeout) {
+                Ok((g, _)) => g,
+                Err(poison) => poison.into_inner().0,
+            };
+        }
+        if guard.count > 0 {
+            // Trim stale burst backlog > 4 frames so latency stays sub-millisecond under 1000 Hz input
+            while guard.count > 4 {
+                guard.head = (guard.head + 1) & (HID_IN_RING_CAP - 1);
+                guard.count -= 1;
+            }
+            let head = guard.head;
+            let report = guard.slots[head];
+            guard.head = (head + 1) & (HID_IN_RING_CAP - 1);
+            guard.count -= 1;
+            report
+        } else {
+            guard.latest
+        }
+    }
+
+    fn latest_report(&self) -> [u8; USB_INPUT_REPORT_LEN] {
+        self.ring
+            .lock()
+            .map(|r| r.latest)
+            .unwrap_or_else(|_| default_neutral_usb_input64(0))
+    }
+
+    fn wake_all(&self) {
+        self.cv.notify_all();
+    }
+}
+
+/// Lightweight cloneable zero-allocation handle held by the high-priority physical HID reader
+/// thread to push gamepad input frames directly into `UsbipCompositeServer`'s EP `0x84` queue.
+#[derive(Clone)]
+pub struct UsbipInputHandle {
+    hid_in: Arc<HidInQueue>,
+    is_edge: bool,
+}
+
+impl UsbipInputHandle {
+    #[inline]
+    pub fn push_physical_raw(&self, raw: &[u8]) -> bool {
+        self.hid_in.push_physical_raw(raw, self.is_edge)
+    }
+
+    #[inline]
+    pub fn push_usb_report64(&self, report: &[u8; USB_INPUT_REPORT_LEN]) {
+        self.hid_in.push_usb_report64(report);
+    }
+
+    pub fn pushed_count(&self) -> u64 {
+        self.hid_in.pushed.load(Ordering::Relaxed)
+    }
+}
+
 struct VirtualDeviceState {
     identity: CompositeDeviceIdentity,
     configuration: u8,
@@ -692,15 +825,12 @@ struct VirtualDeviceState {
     feature_05: [u8; 41],
     feature_09: [u8; 20],
     feature_20: [u8; 64],
-    latest_input: [u8; USB_INPUT_REPORT_LEN],
-    input_seq: u8,
-    input_generation: u64,
-    last_sent_generation: u64,
+    hid_in: Arc<HidInQueue>,
     pacer: Option<PacerHandle>,
 }
 
 impl VirtualDeviceState {
-    fn new(model: ControllerModel, pacer: Option<PacerHandle>) -> Self {
+    fn new(model: ControllerModel, pacer: Option<PacerHandle>, hid_in: Arc<HidInQueue>) -> Self {
         let identity = CompositeDeviceIdentity::for_model(model);
         Self {
             identity,
@@ -716,10 +846,7 @@ impl VirtualDeviceState {
             feature_05: default_feature_05_calibration(),
             feature_09: default_feature_09_pairing(model),
             feature_20: default_feature_20_firmware(model),
-            latest_input: default_neutral_usb_input64(0),
-            input_seq: 0,
-            input_generation: 1, // make initial neutral report immediately available
-            last_sent_generation: 0,
+            hid_in,
             pacer,
         }
     }
@@ -833,7 +960,7 @@ impl VirtualDeviceState {
             0x01 => {
                 // HID GET_REPORT
                 let payload: Vec<u8> = match (report_type, report_id) {
-                    (1, 0x01) => self.latest_input.to_vec(),
+                    (1, 0x01) => self.hid_in.latest_report().to_vec(),
                     (3, 0x05) => self.feature_05.to_vec(),
                     (3, 0x09) => self.feature_09.to_vec(),
                     (3, 0x20) => self.feature_20.to_vec(),
@@ -974,8 +1101,8 @@ struct ServerShared {
     iso_out_packets: AtomicU64,
     iso_in_packets: AtomicU64,
     unlinks_handled: AtomicU64,
+    hid_in: Arc<HidInQueue>,
     state: Mutex<VirtualDeviceState>,
-    input_cv: Condvar,
 }
 
 /// Live local loopback USB/IP v1.1.1 virtual composite DualSense/Edge server.
@@ -1006,6 +1133,7 @@ impl UsbipCompositeServer {
             .port();
 
         let identity = CompositeDeviceIdentity::for_model(model);
+        let hid_in = Arc::new(HidInQueue::new());
         let shared = Arc::new(ServerShared {
             stop: AtomicBool::new(false),
             client_connected: AtomicBool::new(false),
@@ -1015,8 +1143,8 @@ impl UsbipCompositeServer {
             iso_out_packets: AtomicU64::new(0),
             iso_in_packets: AtomicU64::new(0),
             unlinks_handled: AtomicU64::new(0),
-            state: Mutex::new(VirtualDeviceState::new(model, pacer)),
-            input_cv: Condvar::new(),
+            hid_in: Arc::clone(&hid_in),
+            state: Mutex::new(VirtualDeviceState::new(model, pacer, hid_in)),
         });
 
         let thread_shared = Arc::clone(&shared);
@@ -1045,6 +1173,14 @@ impl UsbipCompositeServer {
         self.identity.bus_id
     }
 
+    /// Returns a cloneable zero-allocation handle for pushing physical HID frames directly to EP `0x84`.
+    pub fn input_handle(&self) -> UsbipInputHandle {
+        UsbipInputHandle {
+            hid_in: Arc::clone(&self.shared.hid_in),
+            is_edge: self.identity.model == ControllerModel::DualSenseEdge,
+        }
+    }
+
     /// Updates or clears the live `BluetoothPacer` bridge handle.
     pub fn set_pacer(&self, pacer: Option<PacerHandle>) {
         if let Ok(mut st) = self.shared.state.lock() {
@@ -1062,19 +1198,7 @@ impl UsbipCompositeServer {
     /// Feeds a physical controller input report (USB 64B `0x01` or BT 78B `0x31`) into the virtual HID IN endpoint.
     pub fn update_physical_input(&self, raw: &[u8]) -> bool {
         let edge = self.identity.model == ControllerModel::DualSenseEdge;
-        if let Ok(mut st) = self.shared.state.lock() {
-            let next_seq = st.input_seq.wrapping_add(1);
-            let Some(body63) = strip_to_usb_input_body63(raw, next_seq, edge) else {
-                return false;
-            };
-            st.input_seq = next_seq;
-            st.latest_input[0] = 0x01;
-            st.latest_input[1..64].copy_from_slice(&body63);
-            st.input_generation = st.input_generation.wrapping_add(1);
-            self.shared.input_cv.notify_all();
-            return true;
-        }
-        false
+        self.shared.hid_in.push_physical_raw(raw, edge)
     }
 
     pub fn stats(&self) -> UsbipServerStats {
@@ -1097,7 +1221,7 @@ impl UsbipCompositeServer {
 impl Drop for UsbipCompositeServer {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
-        self.shared.input_cv.notify_all();
+        self.shared.hid_in.wake_all();
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
@@ -1320,25 +1444,9 @@ fn dispatch_urb(
                 Err(st) => (st, Vec::new(), 0),
             }
         }
-        // EP 0x84: HID Interrupt IN (64B USB 0x01 Gamepad Report)
+        // EP 0x84: HID Interrupt IN (64B USB 0x01 Gamepad Report — dedicated zero-alloc queue + instant wake)
         (EP_HID_INT_IN, USBIP_DIR_IN) => {
-            let report = {
-                let Ok(mut st) = shared.state.lock() else {
-                    return (URB_STATUS_EPIPE, Vec::new(), 0);
-                };
-                if st.input_generation == st.last_sent_generation {
-                    let wait = shared
-                        .input_cv
-                        .wait_timeout(st, Duration::from_millis(4))
-                        .map(|(g, _)| g);
-                    st = match wait {
-                        Ok(g) => g,
-                        Err(poison) => poison.into_inner().0,
-                    };
-                }
-                st.last_sent_generation = st.input_generation;
-                st.latest_input
-            };
+            let report = shared.hid_in.pop_or_wait(Duration::from_millis(8));
             shared.hid_in_reports.fetch_add(1, Ordering::Relaxed);
             let n = buf_len.min(report.len());
             (URB_STATUS_OK, report[..n].to_vec(), n)
@@ -1815,7 +1923,9 @@ pub struct DriverStackStatus {
     pub vigembus: DriverState,
     pub opus_available: bool,
     pub opus_version: String,
+    pub opus_path: String,
     pub windows_service_installed: bool,
+    pub windows_service_running: bool,
 }
 
 impl Default for DriverStackStatus {
@@ -1826,7 +1936,9 @@ impl Default for DriverStackStatus {
             vigembus: DriverState::NotInstalled,
             opus_available: false,
             opus_version: String::new(),
+            opus_path: String::new(),
             windows_service_installed: false,
+            windows_service_running: false,
         }
     }
 }
@@ -1870,8 +1982,9 @@ pub fn inspect_driver_stack() -> DriverStackStatus {
         );
         status.hidhide = query_scm_service(scm, &["HidHide"]);
         status.vigembus = query_scm_service(scm, &["ViGEmBus"]);
-        status.windows_service_installed =
-            query_scm_service(scm, &["DualFusionNativeSvc"]) != DriverState::NotInstalled;
+        let svc_state = query_scm_service(scm, &["DualFusionNativeSvc"]);
+        status.windows_service_installed = svc_state != DriverState::NotInstalled;
+        status.windows_service_running = svc_state == DriverState::Running;
         unsafe {
             let _ = CloseServiceHandle(scm);
         }
@@ -1884,9 +1997,10 @@ pub fn inspect_driver_stack() -> DriverStackStatus {
         status.hidhide = DriverState::Running;
     }
 
-    if let Some(ver) = probe_libopus_version() {
+    if let Some((ver, path)) = probe_libopus_info() {
         status.opus_available = true;
         status.opus_version = ver.to_string();
+        status.opus_path = path.to_string();
     }
     status
 }

@@ -3,6 +3,7 @@
 //! protected by a current-user SID SDDL/DACL security descriptor, plus Windows Service
 //! (`DualFusionNativeSvc`) and headless `--engine-daemon` support.
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -10,16 +11,18 @@ use std::time::{Duration, Instant};
 
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_IO_PENDING,
-    ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL,
-    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE,
+    ERROR_CANCELLED, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
+    ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS,
+    ERROR_SERVICE_NOT_ACTIVE, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE,
+    WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Security::{
-    GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
-    TOKEN_USER,
+    GetTokenInformation, TokenElevation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+    TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL,
@@ -32,27 +35,36 @@ use windows::Win32::System::Pipes::{
     PIPE_WAIT,
 };
 use windows::Win32::System::Services::{
-    RegisterServiceCtrlHandlerW, SetServiceStatus, StartServiceCtrlDispatcherW,
-    SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
-    SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOPPED,
-    SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
+    ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
+    CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
+    RegisterServiceCtrlHandlerW, SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
+    SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
+    SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CHANGE_CONFIG, SERVICE_CONFIG_DESCRIPTION,
+    SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL,
+    SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING,
+    SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOP, SERVICE_STOPPED, SERVICE_STOP_PENDING,
+    SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, OpenProcessToken, ResetEvent, SetEvent, WaitForMultipleObjects,
-    WaitForSingleObject, INFINITE,
+    CreateEventW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, ResetEvent, SetEvent,
+    WaitForMultipleObjects, WaitForSingleObject, INFINITE,
 };
+use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
+use crate::audio_guard::{AudioChannelState, AudioGuard, AudioGuardSnapshot};
 use crate::bluetooth::{
     probe_bluetooth_environment, BluetoothEnvironment, BtOnboardingFsm, OnboardingStep,
     PairedDualSenseInfo,
 };
 use crate::config::AppConfig;
-use crate::dsp::try_extract_bt_mic_packet;
-use crate::hid::{enumerate_physical_controllers, HidControllerStream, ProbedController};
+use crate::hid::{
+    enumerate_physical_controllers, HidControllerStream, PhysicalHidReader, ProbedController,
+};
 use crate::hidhide::{recover_journal, HidHideTakeover};
 use crate::opus::{DynamicOpusDecoder, DynamicOpusEncoder};
 use crate::pacer::{BluetoothPacer, PacerConfig, PacerSnapshot};
-use crate::protocol::{BtAudioRoute, ControllerModel, InputFrame, OutputMode, Transport};
+use crate::protocol::{BtAudioRoute, ControllerModel, OutputMode, Transport};
 use crate::usbip::{
     inspect_driver_stack, DriverStackStatus, DriverState, UsbipCompositeServer, UsbipServerStats,
     UsbipVhciLease,
@@ -60,6 +72,10 @@ use crate::usbip::{
 
 pub const SERVICE_PIPE_NAME: &str = r"\\.\pipe\DualFusionNative.Engine";
 pub const WINDOWS_SERVICE_NAME: &str = "DualFusionNativeSvc";
+pub const WINDOWS_SERVICE_DISPLAY_NAME: &str = "DualFusion Native Engine Service";
+pub const WINDOWS_SERVICE_DESCRIPTION: &str =
+    "DualFusion Native zero-UAC DualSense Bluetooth full-feature background engine";
+const SERVICE_DELETE_ACCESS: u32 = 0x0001_0000; // Win32 DELETE standard right
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineRunMode {
@@ -102,6 +118,8 @@ pub enum ServiceCommand {
     TriggerHapticsTest,
     TriggerSpeakerTest,
     TriggerAdaptiveTest,
+    AudioGuardPromoteQuad,
+    AudioGuardRestoreDefaults,
     RefreshEnvironment,
 }
 
@@ -121,6 +139,8 @@ impl ServiceCommand {
             Self::TriggerHapticsTest => "TEST_HAP".into(),
             Self::TriggerSpeakerTest => "TEST_SPK".into(),
             Self::TriggerAdaptiveTest => "TEST_TRIG".into(),
+            Self::AudioGuardPromoteQuad => "AUDIO_QUAD".into(),
+            Self::AudioGuardRestoreDefaults => "AUDIO_RESTORE".into(),
             Self::RefreshEnvironment => "REFRESH".into(),
         }
     }
@@ -142,6 +162,8 @@ impl ServiceCommand {
             "TEST_HAP" => Some(Self::TriggerHapticsTest),
             "TEST_SPK" => Some(Self::TriggerSpeakerTest),
             "TEST_TRIG" => Some(Self::TriggerAdaptiveTest),
+            "AUDIO_QUAD" => Some(Self::AudioGuardPromoteQuad),
+            "AUDIO_RESTORE" => Some(Self::AudioGuardRestoreDefaults),
             "REFRESH" => Some(Self::RefreshEnvironment),
             _ => None,
         }
@@ -157,6 +179,8 @@ pub struct EngineSnapshot {
     pub connected: bool,
     pub model: Option<ControllerModel>,
     pub transport: Option<Transport>,
+    pub polling_hz: u16,
+    pub hid_frames_total: u64,
     pub battery_pct: Option<u8>,
     pub charging: bool,
     pub device_path: String,
@@ -167,6 +191,7 @@ pub struct EngineSnapshot {
     pub drivers: DriverStackStatus,
     pub pacer: PacerSnapshot,
     pub usbip: UsbipServerStats,
+    pub audio_guard: AudioGuardSnapshot,
     pub status_banner: String,
 }
 
@@ -179,6 +204,8 @@ impl Default for EngineSnapshot {
             connected: false,
             model: None,
             transport: None,
+            polling_hz: 0,
+            hid_frames_total: 0,
             battery_pct: None,
             charging: false,
             device_path: String::new(),
@@ -189,6 +216,7 @@ impl Default for EngineSnapshot {
             drivers: DriverStackStatus::default(),
             pacer: PacerSnapshot::default(),
             usbip: UsbipServerStats::default(),
+            audio_guard: AudioGuardSnapshot::default(),
             status_banner: "等待 DualSense 手柄接入…".into(),
         }
     }
@@ -247,11 +275,12 @@ pub fn encode_snapshot_ipc(s: &EngineSnapshot) -> String {
     let vhci_p: i32 = s.usbip.vhci_attached_port.unwrap_or(-1);
     format!(
         "SNAP mode={};btf={};hh={};auto={};route={};rmb={};spk={};mic={};mmute={};u39={};min={};\
-         em={};pc={};conn={};mdl={};tr={};batt={};chg={};path={};hha={};hhw={};\
+         em={};pc={};conn={};mdl={};tr={};hz={};hfr={};batt={};chg={};path={};hha={};hhw={};\
          bta={};btr={};btrn={};btpc={};step={};\
-         du={};dh={};dv={};do={};dov={};dsvc={};\
+         du={};dh={};dv={};do={};dov={};dop={};dsvc={};dsvcr={};\
          pa={};phr={};poa={};pov={};pvc={};pas={};pmd={};p31={};p32={};p36={};p39={};pmp={};pmdec={};pwe={};php={};pap={};pmpk={};perr={};\
-         ur={};up={};uc={};uvp={};uvs={};uu={};uhi={};uho={};uio={};uii={};unl={};banner={}",
+         ur={};up={};uc={};uvp={};uvs={};uu={};uhi={};uho={};uio={};uii={};unl={};\
+         agcs={};agen={};agch={};agsr={};agmk={};agvl={};agvb={};agdr={};agdc={};agar={};agrc={};agqp={};agpc={};agla={};banner={}",
         s.config.output_mode as u8,
         s.config.bt_full_features as u8,
         s.config.hidhide_enabled as u8,
@@ -268,6 +297,8 @@ pub fn encode_snapshot_ipc(s: &EngineSnapshot) -> String {
         s.connected as u8,
         model_u8,
         tr_u8,
+        s.polling_hz,
+        s.hid_frames_total,
         batt_i16,
         s.charging as u8,
         escape_ipc(&s.device_path),
@@ -283,7 +314,9 @@ pub fn encode_snapshot_ipc(s: &EngineSnapshot) -> String {
         s.drivers.vigembus.to_u8(),
         s.drivers.opus_available as u8,
         escape_ipc(&s.drivers.opus_version),
+        escape_ipc(&s.drivers.opus_path),
         s.drivers.windows_service_installed as u8,
+        s.drivers.windows_service_running as u8,
         s.pacer.active as u8,
         s.pacer.high_res_timer as u8,
         s.pacer.opus_available as u8,
@@ -313,6 +346,20 @@ pub fn encode_snapshot_ipc(s: &EngineSnapshot) -> String {
         s.usbip.iso_out_packets,
         s.usbip.iso_in_packets,
         s.usbip.unlinks_handled,
+        s.audio_guard.channel_state.to_u8(),
+        escape_ipc(&s.audio_guard.endpoint_name),
+        s.audio_guard.channels,
+        s.audio_guard.sample_rate,
+        s.audio_guard.channel_mask,
+        s.audio_guard.volume_pct,
+        s.audio_guard.is_virtual_bus as u8,
+        escape_ipc(&s.audio_guard.default_render_name),
+        escape_ipc(&s.audio_guard.default_capture_name),
+        s.audio_guard.anti_hijack_armed as u8,
+        s.audio_guard.restore_count,
+        s.audio_guard.quad_promotions,
+        s.audio_guard.policy_config_available as u8,
+        escape_ipc(&s.audio_guard.last_action),
         escape_ipc(&s.status_banner),
     )
 }
@@ -364,6 +411,8 @@ pub fn decode_snapshot_ipc(line: &str) -> Option<EngineSnapshot> {
                     _ => None,
                 };
             }
+            "hz" => s.polling_hz = v.parse().unwrap_or(0),
+            "hfr" => s.hid_frames_total = v.parse().unwrap_or(0),
             "batt" => {
                 let b = v.parse::<i16>().unwrap_or(-1);
                 s.battery_pct = if b >= 0 { Some((b as u8).min(100)) } else { None };
@@ -382,7 +431,9 @@ pub fn decode_snapshot_ipc(line: &str) -> Option<EngineSnapshot> {
             "dv" => s.drivers.vigembus = DriverState::from_u8(v.parse().unwrap_or(0)),
             "do" => s.drivers.opus_available = v == "1",
             "dov" => s.drivers.opus_version = unescape_ipc(v),
+            "dop" => s.drivers.opus_path = unescape_ipc(v),
             "dsvc" => s.drivers.windows_service_installed = v == "1",
+            "dsvcr" => s.drivers.windows_service_running = v == "1",
             "pa" => s.pacer.active = v == "1",
             "phr" => s.pacer.high_res_timer = v == "1",
             "poa" => s.pacer.opus_available = v == "1",
@@ -415,6 +466,20 @@ pub fn decode_snapshot_ipc(line: &str) -> Option<EngineSnapshot> {
             "uio" => s.usbip.iso_out_packets = v.parse().unwrap_or(0),
             "uii" => s.usbip.iso_in_packets = v.parse().unwrap_or(0),
             "unl" => s.usbip.unlinks_handled = v.parse().unwrap_or(0),
+            "agcs" => s.audio_guard.channel_state = AudioChannelState::from_u8(v.parse().unwrap_or(0)),
+            "agen" => s.audio_guard.endpoint_name = unescape_ipc(v),
+            "agch" => s.audio_guard.channels = v.parse().unwrap_or(0),
+            "agsr" => s.audio_guard.sample_rate = v.parse().unwrap_or(0),
+            "agmk" => s.audio_guard.channel_mask = v.parse().unwrap_or(0),
+            "agvl" => s.audio_guard.volume_pct = v.parse().unwrap_or(0),
+            "agvb" => s.audio_guard.is_virtual_bus = v == "1",
+            "agdr" => s.audio_guard.default_render_name = unescape_ipc(v),
+            "agdc" => s.audio_guard.default_capture_name = unescape_ipc(v),
+            "agar" => s.audio_guard.anti_hijack_armed = v == "1",
+            "agrc" => s.audio_guard.restore_count = v.parse().unwrap_or(0),
+            "agqp" => s.audio_guard.quad_promotions = v.parse().unwrap_or(0),
+            "agpc" => s.audio_guard.policy_config_available = v == "1",
+            "agla" => s.audio_guard.last_action = unescape_ipc(v),
             "banner" => s.status_banner = unescape_ipc(v),
             _ => {}
         }
@@ -1211,6 +1276,443 @@ pub fn run_headless_engine_daemon(
 
 static SVC_STATUS_HANDLE: Mutex<usize> = Mutex::new(0);
 static SVC_STOP_FLAG: AtomicBool = AtomicBool::new(false);
+static SVC_PIPE_USER_SID: Mutex<Option<String>> = Mutex::new(None);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsServiceState {
+    NotInstalled,
+    Stopped,
+    StartPending,
+    Running,
+    StopPending,
+    Unknown,
+}
+
+impl WindowsServiceState {
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::NotInstalled => "未安装",
+            Self::Stopped => "已安装(已停止)",
+            Self::StartPending => "启动中…",
+            Self::Running => "运行中(免 UAC)",
+            Self::StopPending => "停止中…",
+            Self::Unknown => "状态未知",
+        }
+    }
+}
+
+/// Pure deterministic builder for the SCM `lpBinaryPathName` command line:
+/// `"<exe_path>" --service --pipe-user-sid <SID>` (sanitizing SID to `S-1-[0-9-]+`).
+pub fn build_service_binary_path(exe_path: &Path, user_sid: Option<&str>) -> String {
+    let exe_str = exe_path.to_string_lossy().replace('"', "");
+    if let Some(sid) = user_sid.map(str::trim).filter(|s| is_valid_windows_sid(s)) {
+        format!("\"{exe_str}\" --service --pipe-user-sid {sid}")
+    } else {
+        format!("\"{exe_str}\" --service")
+    }
+}
+
+pub fn is_valid_windows_sid(sid: &str) -> bool {
+    sid.starts_with("S-1-")
+        && sid.len() >= 6
+        && sid.len() <= 128
+        && sid
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'-' || b == b'S')
+}
+
+/// Checks whether the current process token is running with administrator elevation (UAC elevated).
+pub fn is_process_elevated() -> bool {
+    let mut token = HANDLE::default();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
+        return false;
+    }
+    let mut elev = TOKEN_ELEVATION::default();
+    let mut ret_len = 0u32;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elev as *mut _ as *mut _),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok()
+    };
+    unsafe {
+        let _ = CloseHandle(token);
+    }
+    ok && elev.TokenIsElevated != 0
+}
+
+/// Re-launches the current executable once with UAC `"runas"` elevation to perform a privileged
+/// SCM service command, waiting up to 15 seconds for its exit code.
+pub fn run_self_elevated_action(cli_args: &str) -> Result<u32, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let file: Vec<u16> = exe
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let params: Vec<u16> = cli_args.encode_utf16().chain(std::iter::once(0)).collect();
+
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(params.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    if unsafe { ShellExecuteExW(&mut sei) }.is_err() {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_CANCELLED {
+            return Err("用户已取消 UAC 管理员提权".into());
+        }
+        return Err(format!("ShellExecuteExW(runas) 失败 (Win32 错误 {})", err.0));
+    }
+    let mut exit_code = 0u32;
+    if !sei.hProcess.is_invalid() {
+        let _ = unsafe { WaitForSingleObject(sei.hProcess, 15_000) };
+        let _ = unsafe { GetExitCodeProcess(sei.hProcess, &mut exit_code) };
+        unsafe {
+            let _ = CloseHandle(sei.hProcess);
+        }
+    }
+    Ok(exit_code)
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Read-only query of `DualFusionNativeSvc` registration & running state via Win32 SCM.
+pub fn query_windows_service_state() -> WindowsServiceState {
+    let Ok(scm) = (unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) })
+    else {
+        return WindowsServiceState::Unknown;
+    };
+    let name_w = to_wide_null(WINDOWS_SERVICE_NAME);
+    let state = match unsafe { OpenServiceW(scm, PCWSTR(name_w.as_ptr()), SERVICE_QUERY_STATUS) } {
+        Ok(svc) => {
+            let mut st = SERVICE_STATUS::default();
+            let s = if unsafe { QueryServiceStatus(svc, &mut st) }.is_ok() {
+                if st.dwCurrentState == SERVICE_RUNNING {
+                    WindowsServiceState::Running
+                } else if st.dwCurrentState == SERVICE_STOPPED {
+                    WindowsServiceState::Stopped
+                } else if st.dwCurrentState == SERVICE_START_PENDING {
+                    WindowsServiceState::StartPending
+                } else if st.dwCurrentState == SERVICE_STOP_PENDING {
+                    WindowsServiceState::StopPending
+                } else {
+                    WindowsServiceState::Unknown
+                }
+            } else {
+                WindowsServiceState::Unknown
+            };
+            unsafe {
+                let _ = CloseServiceHandle(svc);
+            }
+            s
+        }
+        Err(_) => {
+            if unsafe { GetLastError() } == ERROR_SERVICE_DOES_NOT_EXIST {
+                WindowsServiceState::NotInstalled
+            } else {
+                WindowsServiceState::Unknown
+            }
+        }
+    };
+    unsafe {
+        let _ = CloseServiceHandle(scm);
+    }
+    state
+}
+
+fn map_scm_error(op: &str) -> String {
+    let err = unsafe { GetLastError() };
+    if err == ERROR_ACCESS_DENIED {
+        format!("{op} 失败：需要管理员权限 (ERROR_ACCESS_DENIED)")
+    } else if err == ERROR_SERVICE_DOES_NOT_EXIST {
+        format!("{op} 失败：服务 {WINDOWS_SERVICE_NAME} 尚未安装")
+    } else {
+        format!("{op} 失败 (Win32 错误 {})", err.0)
+    }
+}
+
+/// Registers (or updates) `DualFusionNativeSvc` as a `SERVICE_AUTO_START` `LocalSystem` service
+/// with `--service --pipe-user-sid <SID>` so standard-privilege UI processes connect with zero UAC.
+pub fn install_windows_service(exe_path: &Path, user_sid: Option<&str>) -> Result<String, String> {
+    let scm = unsafe {
+        OpenSCManagerW(
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SC_MANAGER_CREATE_SERVICE | SC_MANAGER_CONNECT,
+        )
+    }
+    .map_err(|_| map_scm_error("打开服务管理器 (OpenSCManagerW)"))?;
+
+    let name_w = to_wide_null(WINDOWS_SERVICE_NAME);
+    let display_w = to_wide_null(WINDOWS_SERVICE_DISPLAY_NAME);
+    let bin_cmd = build_service_binary_path(exe_path, user_sid);
+    let bin_w = to_wide_null(&bin_cmd);
+    let mut desc_w = to_wide_null(WINDOWS_SERVICE_DESCRIPTION);
+
+    let created = unsafe {
+        CreateServiceW(
+            scm,
+            PCWSTR(name_w.as_ptr()),
+            PCWSTR(display_w.as_ptr()),
+            SERVICE_ALL_ACCESS,
+            SERVICE_WIN32_OWN_PROCESS,
+            SERVICE_AUTO_START,
+            SERVICE_ERROR_NORMAL,
+            PCWSTR(bin_w.as_ptr()),
+            PCWSTR::null(),
+            None,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            PCWSTR::null(),
+        )
+    };
+
+    let (svc, updated) = match created {
+        Ok(h) => (h, false),
+        Err(_) if unsafe { GetLastError() } == ERROR_SERVICE_EXISTS => {
+            let existing = unsafe {
+                OpenServiceW(
+                    scm,
+                    PCWSTR(name_w.as_ptr()),
+                    SERVICE_CHANGE_CONFIG | SERVICE_QUERY_STATUS,
+                )
+            }
+            .map_err(|_| {
+                unsafe {
+                    let _ = CloseServiceHandle(scm);
+                }
+                map_scm_error("打开已存在服务 (OpenServiceW)")
+            })?;
+            let cfg_ok = unsafe {
+                ChangeServiceConfigW(
+                    existing,
+                    SERVICE_WIN32_OWN_PROCESS,
+                    SERVICE_AUTO_START,
+                    SERVICE_ERROR_NORMAL,
+                    PCWSTR(bin_w.as_ptr()),
+                    PCWSTR::null(),
+                    None,
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    PCWSTR(display_w.as_ptr()),
+                )
+            };
+            if cfg_ok.is_err() {
+                let msg = map_scm_error("更新服务配置 (ChangeServiceConfigW)");
+                unsafe {
+                    let _ = CloseServiceHandle(existing);
+                    let _ = CloseServiceHandle(scm);
+                }
+                return Err(msg);
+            }
+            (existing, true)
+        }
+        Err(_) => {
+            let msg = map_scm_error("创建服务 (CreateServiceW)");
+            unsafe {
+                let _ = CloseServiceHandle(scm);
+            }
+            return Err(msg);
+        }
+    };
+
+    let desc = SERVICE_DESCRIPTIONW {
+        lpDescription: PWSTR(desc_w.as_mut_ptr()),
+    };
+    unsafe {
+        let _ = ChangeServiceConfig2W(
+            svc,
+            SERVICE_CONFIG_DESCRIPTION,
+            Some(&desc as *const _ as *const _),
+        );
+        let _ = CloseServiceHandle(svc);
+        let _ = CloseServiceHandle(scm);
+    }
+
+    if updated {
+        Ok(format!(
+            "已更新免 UAC 服务 {WINDOWS_SERVICE_NAME} 配置（自动启动，已授权当前用户管道访问）"
+        ))
+    } else {
+        Ok(format!(
+            "已安装免 UAC 服务 {WINDOWS_SERVICE_NAME}（LocalSystem 自动启动，已授权当前用户管道访问）"
+        ))
+    }
+}
+
+/// Starts `DualFusionNativeSvc` and waits up to 5 seconds until it reaches `SERVICE_RUNNING`.
+pub fn start_windows_service() -> Result<String, String> {
+    let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
+        .map_err(|_| map_scm_error("打开服务管理器"))?;
+    let name_w = to_wide_null(WINDOWS_SERVICE_NAME);
+    let svc = match unsafe {
+        OpenServiceW(
+            scm,
+            PCWSTR(name_w.as_ptr()),
+            SERVICE_START | SERVICE_QUERY_STATUS,
+        )
+    } {
+        Ok(h) => h,
+        Err(_) => {
+            let msg = map_scm_error("打开服务");
+            unsafe {
+                let _ = CloseServiceHandle(scm);
+            }
+            return Err(msg);
+        }
+    };
+
+    let start_res = unsafe { StartServiceW(svc, None) };
+    if start_res.is_err() && unsafe { GetLastError() } != ERROR_SERVICE_ALREADY_RUNNING {
+        let msg = map_scm_error("启动服务 (StartServiceW)");
+        unsafe {
+            let _ = CloseServiceHandle(svc);
+            let _ = CloseServiceHandle(scm);
+        }
+        return Err(msg);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut running = false;
+    while Instant::now() < deadline {
+        let mut st = SERVICE_STATUS::default();
+        if unsafe { QueryServiceStatus(svc, &mut st) }.is_ok()
+            && st.dwCurrentState == SERVICE_RUNNING
+        {
+            running = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+
+    unsafe {
+        let _ = CloseServiceHandle(svc);
+        let _ = CloseServiceHandle(scm);
+    }
+
+    if running {
+        Ok(format!("后台服务 {WINDOWS_SERVICE_NAME} 已启动运行（Named Pipe 在线）"))
+    } else {
+        Ok(format!("已下发启动指令，服务 {WINDOWS_SERVICE_NAME} 正在启动中…"))
+    }
+}
+
+/// Gracefully stops `DualFusionNativeSvc` via `SERVICE_CONTROL_STOP` and waits up to 5 seconds.
+pub fn stop_windows_service() -> Result<String, String> {
+    let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
+        .map_err(|_| map_scm_error("打开服务管理器"))?;
+    let name_w = to_wide_null(WINDOWS_SERVICE_NAME);
+    let svc = match unsafe {
+        OpenServiceW(
+            scm,
+            PCWSTR(name_w.as_ptr()),
+            SERVICE_STOP | SERVICE_QUERY_STATUS,
+        )
+    } {
+        Ok(h) => h,
+        Err(_) => {
+            let msg = map_scm_error("打开服务");
+            unsafe {
+                let _ = CloseServiceHandle(scm);
+            }
+            return Err(msg);
+        }
+    };
+
+    let mut st = SERVICE_STATUS::default();
+    let ctrl_res = unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut st) };
+    if ctrl_res.is_err() && unsafe { GetLastError() } != ERROR_SERVICE_NOT_ACTIVE {
+        let msg = map_scm_error("停止服务 (ControlService)");
+        unsafe {
+            let _ = CloseServiceHandle(svc);
+            let _ = CloseServiceHandle(scm);
+        }
+        return Err(msg);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if unsafe { QueryServiceStatus(svc, &mut st) }.is_ok()
+            && st.dwCurrentState == SERVICE_STOPPED
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+
+    unsafe {
+        let _ = CloseServiceHandle(svc);
+        let _ = CloseServiceHandle(scm);
+    }
+    Ok(format!("后台服务 {WINDOWS_SERVICE_NAME} 已停止"))
+}
+
+/// Smoothly stops (if running) and deletes `DualFusionNativeSvc` from Windows SCM.
+pub fn uninstall_windows_service() -> Result<String, String> {
+    let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
+        .map_err(|_| map_scm_error("打开服务管理器"))?;
+    let name_w = to_wide_null(WINDOWS_SERVICE_NAME);
+    let svc = match unsafe {
+        OpenServiceW(
+            scm,
+            PCWSTR(name_w.as_ptr()),
+            SERVICE_STOP | SERVICE_QUERY_STATUS | SERVICE_DELETE_ACCESS,
+        )
+    } {
+        Ok(h) => h,
+        Err(_) => {
+            let msg = map_scm_error("打开服务");
+            unsafe {
+                let _ = CloseServiceHandle(scm);
+            }
+            return Err(msg);
+        }
+    };
+
+    let mut st = SERVICE_STATUS::default();
+    if unsafe { QueryServiceStatus(svc, &mut st) }.is_ok() && st.dwCurrentState != SERVICE_STOPPED {
+        let _ = unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut st) };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if unsafe { QueryServiceStatus(svc, &mut st) }.is_ok()
+                && st.dwCurrentState == SERVICE_STOPPED
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(120));
+        }
+    }
+
+    let del_res = unsafe { DeleteService(svc) };
+    let err_msg = if del_res.is_err() {
+        Some(map_scm_error("卸载服务 (DeleteService)"))
+    } else {
+        None
+    };
+
+    unsafe {
+        let _ = CloseServiceHandle(svc);
+        let _ = CloseServiceHandle(scm);
+    }
+
+    match err_msg {
+        None => Ok(format!("已停止并卸载后台服务 {WINDOWS_SERVICE_NAME}")),
+        Some(e) => Err(e),
+    }
+}
 
 fn report_scm_status(state: u32, controls: u32, win32_exit: u32, wait_hint_ms: u32) {
     let raw = SVC_STATUS_HANDLE.lock().map(|g| *g).unwrap_or(0);
@@ -1239,10 +1741,7 @@ unsafe extern "system" fn scm_ctrl_handler(control: u32) {
 }
 
 unsafe extern "system" fn scm_service_main(_argc: u32, _argv: *mut PWSTR) {
-    let name_w: Vec<u16> = WINDOWS_SERVICE_NAME
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let name_w = to_wide_null(WINDOWS_SERVICE_NAME);
     if let Ok(handle) = RegisterServiceCtrlHandlerW(PCWSTR(name_w.as_ptr()), Some(scm_ctrl_handler))
     {
         if let Ok(mut g) = SVC_STATUS_HANDLE.lock() {
@@ -1252,9 +1751,10 @@ unsafe extern "system" fn scm_service_main(_argc: u32, _argv: *mut PWSTR) {
     SVC_STOP_FLAG.store(false, Ordering::Release);
     report_scm_status(SERVICE_START_PENDING.0, 0, 0, 3_000);
 
+    let extra_sid = SVC_PIPE_USER_SID.lock().ok().and_then(|g| g.clone());
     let cfg = AppConfig::load_default();
     let host = Arc::new(EngineHost::start(cfg));
-    let pipe = NamedPipeServer::start(SERVICE_PIPE_NAME, Arc::clone(&host), None);
+    let pipe = NamedPipeServer::start(SERVICE_PIPE_NAME, Arc::clone(&host), extra_sid.as_deref());
 
     if pipe.is_ok() {
         report_scm_status(
@@ -1272,12 +1772,16 @@ unsafe extern "system" fn scm_service_main(_argc: u32, _argv: *mut PWSTR) {
     report_scm_status(SERVICE_STOPPED.0, 0, 0, 0);
 }
 
-/// Dispatches execution as a native Windows Service (`DualFusionNativeSvc`) under SCM.
-pub fn run_as_windows_service() -> Result<(), String> {
-    let mut name_w: Vec<u16> = WINDOWS_SERVICE_NAME
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+/// Dispatches execution as a native Windows Service (`DualFusionNativeSvc`) under SCM,
+/// forwarding `--pipe-user-sid <SID>` into the Named Pipe SDDL DACL.
+pub fn run_as_windows_service(pipe_user_sid: Option<&str>) -> Result<(), String> {
+    if let Ok(mut g) = SVC_PIPE_USER_SID.lock() {
+        *g = pipe_user_sid
+            .map(str::trim)
+            .filter(|s| is_valid_windows_sid(s))
+            .map(str::to_string);
+    }
+    let mut name_w = to_wide_null(WINDOWS_SERVICE_NAME);
     let table = [
         SERVICE_TABLE_ENTRYW {
             lpServiceName: PWSTR(name_w.as_mut_ptr()),
@@ -1398,26 +1902,31 @@ fn engine_worker_loop(inner: Arc<HostInner>) {
         .unwrap_or_default();
     let mut onboarding = BtOnboardingFsm::new();
     let mut takeover = HidHideTakeover::new();
+    let mut audio_guard = AudioGuard::new();
     let mut pacer: Option<BluetoothPacer> = None;
     let mut usbip_srv: Option<UsbipCompositeServer> = None;
     let mut vhci_lease: Option<UsbipVhciLease> = None;
     let mut vhci_attempted = false;
     let mut vhci_status_msg = String::new();
     let mut active_dev: Option<ProbedController> = None;
-    let mut read_stream: Option<HidControllerStream> = None;
+    let mut hid_reader: Option<PhysicalHidReader> = None;
     let mut last_batt: Option<u8> = None;
     let mut last_charging = false;
+    let mut last_polling_hz: u16 = 0;
+    let mut last_hid_frames: u64 = 0;
     let mut bt_env = probe_bluetooth_environment();
     let mut drivers = inspect_driver_stack();
+    let mut audio_snap = audio_guard.inspect_readonly();
     let mut last_env_probe = Instant::now();
+    let mut last_audio_guard_check = Instant::now();
     let mut last_hid_probe = Instant::now() - Duration::from_secs(2);
     let mut status_banner = "等待 DualSense 手柄接入…".to_string();
     let mut hidhide_warning = String::new();
-    let mut read_buf = [0u8; 128];
 
     while !inner.stop.load(Ordering::Acquire) {
         let mut config_dirty = false;
         let mut force_env_refresh = false;
+        let mut reader_targets_dirty = false;
 
         // 1. Drain UI / Named Pipe IPC commands
         let pending_cmds: Vec<ServiceCommand> = inner
@@ -1497,6 +2006,18 @@ fn engine_worker_loop(inner: Arc<HostInner>) {
                         status_banner = "需通过蓝牙连接 DualSense 并启用满血模式后触发测试".into();
                     }
                 }
+                ServiceCommand::AudioGuardPromoteQuad => {
+                    audio_snap = audio_guard.trigger_quad_promotion_now();
+                    if !audio_snap.last_action.is_empty() {
+                        status_banner = audio_snap.last_action.clone();
+                    }
+                }
+                ServiceCommand::AudioGuardRestoreDefaults => {
+                    audio_snap = audio_guard.trigger_restore_defaults_now();
+                    if !audio_snap.last_action.is_empty() {
+                        status_banner = audio_snap.last_action.clone();
+                    }
+                }
                 ServiceCommand::RefreshEnvironment => {
                     force_env_refresh = true;
                     vhci_attempted = false;
@@ -1513,35 +2034,46 @@ fn engine_worker_loop(inner: Arc<HostInner>) {
             }
         }
 
-        // 2. Periodically refresh Bluetooth adapter/devices & Windows driver stack
+        // 2. Periodically refresh Bluetooth adapter/devices, Windows driver stack & read-only AudioGuard status
         if force_env_refresh || last_env_probe.elapsed() >= Duration::from_secs(2) {
             bt_env = probe_bluetooth_environment();
             drivers = inspect_driver_stack();
+            if vhci_lease.is_none() {
+                audio_snap = audio_guard.inspect_readonly();
+            }
             last_env_probe = Instant::now();
         }
 
-        // 3. Periodically probe physical DualSense HID devices
-        if force_env_refresh || last_hid_probe.elapsed() >= Duration::from_millis(850) {
+        // 3. Periodically probe physical DualSense HID devices (or react immediately to HID reader I/O disconnect)
+        let reader_errored = hid_reader.as_ref().is_some_and(|r| r.telemetry().io_error);
+        if force_env_refresh || reader_errored || last_hid_probe.elapsed() >= Duration::from_millis(850)
+        {
             let found = enumerate_physical_controllers().into_iter().next();
-            let path_changed = match (&active_dev, &found) {
-                (Some(a), Some(b)) => !a.device_path.eq_ignore_ascii_case(&b.device_path),
-                (None, Some(_)) | (Some(_), None) => true,
-                (None, None) => false,
-            };
+            let path_changed = reader_errored
+                || match (&active_dev, &found) {
+                    (Some(a), Some(b)) => !a.device_path.eq_ignore_ascii_case(&b.device_path),
+                    (None, Some(_)) | (Some(_), None) => true,
+                    (None, None) => false,
+                };
             if path_changed {
+                hid_reader = None;
                 vhci_lease = None;
                 usbip_srv = None;
                 vhci_attempted = false;
                 vhci_status_msg.clear();
                 pacer = None;
-                read_stream = None;
                 takeover.release();
                 last_batt = None;
                 last_charging = false;
+                last_polling_hz = 0;
+                last_hid_frames = 0;
                 active_dev = found;
                 if let Some(ref dev) = active_dev {
-                    if let Ok(s) = HidControllerStream::open(dev, true) {
-                        read_stream = Some(s);
+                    if let Ok(stream) = HidControllerStream::open(dev, true) {
+                        if let Ok(reader) = PhysicalHidReader::start(Box::new(stream), None, None) {
+                            hid_reader = Some(reader);
+                            reader_targets_dirty = true;
+                        }
                     }
                     status_banner = format!(
                         "已连接 {} ({})",
@@ -1559,7 +2091,7 @@ fn engine_worker_loop(inner: Arc<HostInner>) {
             last_hid_probe = Instant::now();
         }
 
-        // 4. Manage HidHide, Bluetooth Pacer & Local Loopback USB/IP Virtual Composite DualSense
+        // 4. Manage HidHide, Bluetooth Pacer, Local Loopback USB/IP Server & AudioGuard Anti-Hijack
         let hid_bt_connected = active_dev
             .as_ref()
             .is_some_and(|d| d.transport == Transport::Bluetooth);
@@ -1632,20 +2164,23 @@ fn engine_worker_loop(inner: Arc<HostInner>) {
                                 vhci_attempted = false;
                             }
                         }
+                        reader_targets_dirty = true;
                     }
                 }
-            } else if !want_pacer {
+            } else if !want_pacer && (pacer.is_some() || usbip_srv.is_some()) {
                 vhci_lease = None;
                 usbip_srv = None;
                 vhci_attempted = false;
                 vhci_status_msg.clear();
                 pacer = None;
+                reader_targets_dirty = true;
             }
 
-            // Attempt usbip-win2 VHCI attach once when loopback server is running
+            // Snapshot user's non-DualSense default audio endpoints BEFORE attaching usbip-win2 VHCI
             if let Some(ref srv) = usbip_srv {
                 if vhci_lease.is_none() && !vhci_attempted {
                     vhci_attempted = true;
+                    audio_guard.arm_before_vhci_attach();
                     match UsbipVhciLease::attach(
                         srv.port(),
                         srv.bus_id(),
@@ -1659,6 +2194,7 @@ fn engine_worker_loop(inner: Arc<HostInner>) {
                                 srv.port()
                             );
                             vhci_lease = Some(lease);
+                            last_audio_guard_check = Instant::now() - Duration::from_secs(2);
                         }
                         Err(e) => {
                             vhci_status_msg = e.friendly_message_zh();
@@ -1668,31 +2204,48 @@ fn engine_worker_loop(inner: Arc<HostInner>) {
             }
         }
 
-        // 5. Overlapped bounded-timeout poll for input forwarding, battery & 0xD4 mic telemetry
-        if let Some(ref mut s) = read_stream {
-            if let Ok(n) = s.read_report_timeout(&mut read_buf, 25) {
-                if n > 0 {
-                    let raw = &read_buf[..n];
-                    if let Some(mic_opus) = try_extract_bt_mic_packet(raw) {
-                        if let Some(ref p) = pacer {
-                            p.feed_mic_opus_packet(mic_opus);
-                        }
-                    } else {
-                        if let Some(ref srv) = usbip_srv {
-                            srv.update_physical_input(raw);
-                        }
-                        if let Some(frame) = InputFrame::parse(raw) {
-                            if frame.battery_pct.is_some() {
-                                last_batt = frame.battery_pct;
-                                last_charging = frame.charging;
-                            }
-                        }
-                    }
-                }
+        // Hot-swap downstream USB/IP & Pacer handles into the dedicated high-priority HID reader thread
+        if reader_targets_dirty {
+            if let Some(ref reader) = hid_reader {
+                reader.set_targets(
+                    usbip_srv.as_ref().map(UsbipCompositeServer::input_handle),
+                    pacer.as_ref().map(BluetoothPacer::control_handle),
+                );
             }
         }
 
-        // 6. Publish snapshot to UI / Tray / Named Pipe subscribers
+        // 5. Enforce AudioGuard (Anti-Hijack + 4ch Quad 0x33 auto-promotion) while virtual VHCI is mounted
+        if vhci_lease.is_some() {
+            let cadence = if audio_guard.is_watch_window_active() {
+                Duration::from_millis(450)
+            } else {
+                Duration::from_secs(2)
+            };
+            if last_audio_guard_check.elapsed() >= cadence {
+                audio_snap = audio_guard.enforce_post_attach();
+                last_audio_guard_check = Instant::now();
+            }
+        }
+
+        // 6. Lock-free atomic read of high-priority physical HID reader telemetry (250–1000 Hz zero polling lag!)
+        let mut telemetry_changed = false;
+        if let Some(ref reader) = hid_reader {
+            let tel = reader.telemetry();
+            if tel.polling_hz != last_polling_hz
+                || tel.battery_pct != last_batt
+                || tel.charging != last_charging
+            {
+                telemetry_changed = true;
+            }
+            last_polling_hz = tel.polling_hz;
+            last_hid_frames = tel.frames_total;
+            if tel.battery_pct.is_some() {
+                last_batt = tel.battery_pct;
+                last_charging = tel.charging;
+            }
+        }
+
+        // 7. Publish snapshot to UI / Tray / Named Pipe subscribers
         let mut usbip_stats = usbip_srv
             .as_ref()
             .map(UsbipCompositeServer::stats)
@@ -1705,6 +2258,8 @@ fn engine_worker_loop(inner: Arc<HostInner>) {
             snap.connected = active_dev.is_some();
             snap.model = active_dev.as_ref().map(|d| d.model);
             snap.transport = active_dev.as_ref().map(|d| d.transport);
+            snap.polling_hz = last_polling_hz;
+            snap.hid_frames_total = last_hid_frames;
             snap.battery_pct = last_batt;
             snap.charging = last_charging;
             snap.device_path = active_dev
@@ -1718,9 +2273,10 @@ fn engine_worker_loop(inner: Arc<HostInner>) {
             snap.drivers = drivers.clone();
             snap.pacer = pacer.as_ref().map(BluetoothPacer::snapshot).unwrap_or_default();
             snap.usbip = usbip_stats;
+            snap.audio_guard = audio_snap.clone();
             snap.status_banner = status_banner.clone();
         }
-        if had_cmds || config_dirty || force_env_refresh {
+        if had_cmds || config_dirty || force_env_refresh || telemetry_changed {
             inner.snapshot_gen.fetch_add(1, Ordering::Release);
         }
 
@@ -1731,6 +2287,7 @@ fn engine_worker_loop(inner: Arc<HostInner>) {
         }
     }
 
+    drop(hid_reader);
     drop(vhci_lease);
     drop(usbip_srv);
     drop(pacer);

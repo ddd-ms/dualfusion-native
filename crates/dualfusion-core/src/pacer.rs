@@ -172,6 +172,8 @@ struct SharedState {
     haptic_ring: StereoRingBuffer<RING_CAPACITY>,
     audio_ring: StereoRingBuffer<RING_CAPACITY>,
     mic_pcm_ring: StereoRingBuffer<RING_CAPACITY>,
+    decoder: Mutex<Box<dyn OpusFrameDecoder>>,
+    mic_sink: Mutex<Option<Box<dyn MicUplinkSink>>>,
 
     pending_state: Mutex<(bool, [u8; 47])>,
     need_voice_coil_init: AtomicBool,
@@ -330,6 +332,54 @@ impl SharedState {
         frames * 4
     }
 
+    /// Feeds a `0xD4` wireless mic Opus uplink frame extracted from BT `0x31` directly on the HID reader thread.
+    fn feed_mic_opus_packet(&self, opus_packet: &[u8]) {
+        self.mic_packets.fetch_add(1, Ordering::Relaxed);
+        if !self.is_mic_duplex_active() || opus_packet.is_empty() {
+            return;
+        }
+        let mut mono = [0i16; OPUS_INPUT_FRAMES];
+        let decoded = {
+            let Ok(mut dec) = self.decoder.lock() else {
+                return;
+            };
+            if !dec.is_available() {
+                return;
+            }
+            dec.decode_48k_mono_10ms(opus_packet, &mut mono)
+        };
+        if decoded == 0 {
+            return;
+        }
+        self.mic_decoded.fetch_add(1, Ordering::Relaxed);
+
+        let eff_muted = self.cfg_mic_muted.load(Ordering::Relaxed)
+            || self.host_mic_muted.load(Ordering::Relaxed);
+        let gain = if eff_muted {
+            0.0
+        } else {
+            (self.host_mic_pct.load(Ordering::Relaxed) as f64) * 0.02
+        };
+        let mut peak: u32 = 0;
+        for sample in &mut mono[..decoded] {
+            let scaled = if eff_muted {
+                0
+            } else {
+                ((*sample as f64 * gain).round() as i32).clamp(-32768, 32767) as i16
+            };
+            peak = peak.max(scaled.unsigned_abs() as u32);
+            *sample = scaled;
+            let _ = self.mic_pcm_ring.push_frame(scaled, scaled);
+        }
+        self.mic_peak_pct
+            .store(((peak * 100) / 32767).min(100) as u8, Ordering::Relaxed);
+        if let Ok(mut guard) = self.mic_sink.lock() {
+            if let Some(sink) = guard.as_mut() {
+                sink.submit_mono_48k(&mono[..decoded]);
+            }
+        }
+    }
+
     fn snapshot(&self) -> PacerSnapshot {
         PacerSnapshot {
             active: !self.stop_flag.load(Ordering::Acquire),
@@ -416,6 +466,11 @@ impl PacerHandle {
         self.shared.mic_pcm_ring.available()
     }
 
+    /// Feeds a `0xD4` wireless mic Opus uplink packet directly from the physical HID reader thread.
+    pub fn feed_mic_opus_packet(&self, opus_packet: &[u8]) {
+        self.shared.feed_mic_opus_packet(opus_packet);
+    }
+
     pub fn snapshot(&self) -> PacerSnapshot {
         self.shared.snapshot()
     }
@@ -423,8 +478,6 @@ impl PacerHandle {
 
 pub struct BluetoothPacer {
     shared: Arc<SharedState>,
-    decoder: Mutex<Box<dyn OpusFrameDecoder>>,
-    mic_sink: Mutex<Option<Box<dyn MicUplinkSink>>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -451,6 +504,8 @@ impl BluetoothPacer {
             haptic_ring: StereoRingBuffer::new(),
             audio_ring: StereoRingBuffer::new(),
             mic_pcm_ring: StereoRingBuffer::new(),
+            decoder: Mutex::new(decoder),
+            mic_sink: Mutex::new(mic_sink),
             pending_state: Mutex::new((false, [0u8; 47])),
             need_voice_coil_init: AtomicBool::new(false),
             voice_coil_active: AtomicBool::new(false),
@@ -496,8 +551,6 @@ impl BluetoothPacer {
 
         Ok(Self {
             shared,
-            decoder: Mutex::new(decoder),
-            mic_sink: Mutex::new(mic_sink),
             thread: Some(handle),
         })
     }
@@ -576,51 +629,7 @@ impl BluetoothPacer {
 
     /// Feeds a `0xD4` wireless mic Opus uplink frame extracted from BT `0x31`.
     pub fn feed_mic_opus_packet(&self, opus_packet: &[u8]) {
-        self.shared.mic_packets.fetch_add(1, Ordering::Relaxed);
-        if !self.shared.is_mic_duplex_active() || opus_packet.is_empty() {
-            return;
-        }
-        let mut mono = [0i16; OPUS_INPUT_FRAMES];
-        let decoded = {
-            let Ok(mut dec) = self.decoder.lock() else {
-                return;
-            };
-            if !dec.is_available() {
-                return;
-            }
-            dec.decode_48k_mono_10ms(opus_packet, &mut mono)
-        };
-        if decoded == 0 {
-            return;
-        }
-        self.shared.mic_decoded.fetch_add(1, Ordering::Relaxed);
-
-        let eff_muted = self.shared.cfg_mic_muted.load(Ordering::Relaxed)
-            || self.shared.host_mic_muted.load(Ordering::Relaxed);
-        let gain = if eff_muted {
-            0.0
-        } else {
-            (self.shared.host_mic_pct.load(Ordering::Relaxed) as f64) * 0.02
-        };
-        let mut peak: u32 = 0;
-        for sample in &mut mono[..decoded] {
-            let scaled = if eff_muted {
-                0
-            } else {
-                ((*sample as f64 * gain).round() as i32).clamp(-32768, 32767) as i16
-            };
-            peak = peak.max(scaled.unsigned_abs() as u32);
-            *sample = scaled;
-            let _ = self.shared.mic_pcm_ring.push_frame(scaled, scaled);
-        }
-        self.shared
-            .mic_peak_pct
-            .store(((peak * 100) / 32767).min(100) as u8, Ordering::Relaxed);
-        if let Ok(mut guard) = self.mic_sink.lock() {
-            if let Some(sink) = guard.as_mut() {
-                sink.submit_mono_48k(&mono[..decoded]);
-            }
-        }
+        self.shared.feed_mic_opus_packet(opus_packet);
     }
 
     pub fn inject_haptics_test(&self, duration_ms: u32) {

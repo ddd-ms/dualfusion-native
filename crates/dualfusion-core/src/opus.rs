@@ -1,13 +1,14 @@
 //! Zero-hard-dependency `libopus` (`opus.dll`) C ABI interface for DualSense BT 0x36 (speaker/headset)
 //! and 0xD4 (wireless microphone) Opus framing, plus deterministic mock codec for unit testing.
 
-use std::ffi::{c_char, c_int, c_void, CStr};
-use std::path::PathBuf;
+use std::ffi::{c_char, c_int, c_void, CStr, OsString};
+use std::os::windows::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use windows::core::{PCSTR, PCWSTR};
 use windows::Win32::Foundation::HMODULE;
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetProcAddress, LoadLibraryW};
 
 use crate::dsp::{OPUS_INPUT_FRAMES, SAMPLE_RATE_HZ};
 
@@ -43,6 +44,7 @@ type FnGetVersion = unsafe extern "C" fn() -> *const c_char;
 struct OpusSymbols {
     _module: usize,
     version: String,
+    loaded_path: String,
     encoder_create: FnEncoderCreate,
     encoder_destroy: FnEncoderDestroy,
     encoder_ctl: FnEncoderCtl,
@@ -54,6 +56,8 @@ struct OpusSymbols {
 
 static OPUS_LIB: OnceLock<Option<OpusSymbols>> = OnceLock::new();
 
+pub const ENV_DUALFUSION_OPUS_DLL: &str = "DUALFUSION_OPUS_DLL";
+
 fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -63,17 +67,83 @@ unsafe fn load_sym<T: Copy>(h: HMODULE, name: &[u8]) -> Option<T> {
     Some(std::mem::transmute_copy(&p))
 }
 
-fn candidate_opus_paths() -> Vec<PathBuf> {
+fn push_unique_path(paths: &mut Vec<PathBuf>, p: PathBuf) {
+    let key = p.to_string_lossy().to_ascii_lowercase();
+    if !key.is_empty() && !paths.iter().any(|e| e.to_string_lossy().eq_ignore_ascii_case(&key)) {
+        paths.push(p);
+    }
+}
+
+/// Builds the deterministic `opus.dll` search order:
+/// 1. `DUALFUSION_OPUS_DLL` environment override (exact file or directory)
+/// 2. Executable directory (`<exe_dir>\opus.dll`, `libopus-0.dll`)
+/// 3. Current working directory (`<cwd>\opus.dll`, `libopus-0.dll`)
+/// 4. `%LOCALAPPDATA%\Programs\DualFusion\opus.dll` (zero-config compatibility discovery, read-only)
+/// 5. Standard DLL search fallback (`opus.dll`, `libopus-0.dll`)
+pub fn build_candidate_opus_paths(
+    env_override: Option<&str>,
+    exe_dir: Option<&Path>,
+    cwd: Option<&Path>,
+    local_appdata: Option<&str>,
+) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            paths.push(dir.join("opus.dll"));
-            paths.push(dir.join("libopus-0.dll"));
+    if let Some(raw) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(raw);
+        let looks_like_dll = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("dll"));
+        if looks_like_dll {
+            push_unique_path(&mut paths, p);
+        } else {
+            push_unique_path(&mut paths, p.join("opus.dll"));
+            push_unique_path(&mut paths, p.join("libopus-0.dll"));
+            push_unique_path(&mut paths, p);
         }
     }
-    paths.push(PathBuf::from("opus.dll"));
-    paths.push(PathBuf::from("libopus-0.dll"));
+    if let Some(dir) = exe_dir {
+        push_unique_path(&mut paths, dir.join("opus.dll"));
+        push_unique_path(&mut paths, dir.join("libopus-0.dll"));
+    }
+    if let Some(dir) = cwd {
+        push_unique_path(&mut paths, dir.join("opus.dll"));
+        push_unique_path(&mut paths, dir.join("libopus-0.dll"));
+    }
+    if let Some(local) = local_appdata.map(str::trim).filter(|s| !s.is_empty()) {
+        let df_dir = PathBuf::from(local).join("Programs").join("DualFusion");
+        push_unique_path(&mut paths, df_dir.join("opus.dll"));
+        push_unique_path(&mut paths, df_dir.join("libopus-0.dll"));
+    }
+    push_unique_path(&mut paths, PathBuf::from("opus.dll"));
+    push_unique_path(&mut paths, PathBuf::from("libopus-0.dll"));
     paths
+}
+
+fn candidate_opus_paths() -> Vec<PathBuf> {
+    let env_override = std::env::var(ENV_DUALFUSION_OPUS_DLL).ok();
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let cwd = std::env::current_dir().ok();
+    let local_appdata = std::env::var("LOCALAPPDATA").ok();
+    build_candidate_opus_paths(
+        env_override.as_deref(),
+        exe_dir.as_deref(),
+        cwd.as_deref(),
+        local_appdata.as_deref(),
+    )
+}
+
+fn resolve_module_path(h: HMODULE, fallback: &Path) -> String {
+    let mut buf = [0u16; 1024];
+    let len = unsafe { GetModuleFileNameW(h, &mut buf) } as usize;
+    if len > 0 && len < buf.len() {
+        OsString::from_wide(&buf[..len])
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        fallback.to_string_lossy().into_owned()
+    }
 }
 
 fn get_opus_symbols() -> Option<&'static OpusSymbols> {
@@ -115,10 +185,12 @@ fn get_opus_symbols() -> Option<&'static OpusSymbols> {
                                 }
                             })
                             .unwrap_or_else(|| "libopus".to_string());
+                        let loaded_path = resolve_module_path(h, &candidate);
 
                         return Some(OpusSymbols {
                             _module: h.0 as usize,
                             version,
+                            loaded_path,
                             encoder_create,
                             encoder_destroy,
                             encoder_ctl,
@@ -137,6 +209,11 @@ fn get_opus_symbols() -> Option<&'static OpusSymbols> {
 
 pub fn probe_libopus_version() -> Option<&'static str> {
     get_opus_symbols().map(|s| s.version.as_str())
+}
+
+/// Returns `(version_string, resolved_dll_path)` if `opus.dll` was dynamically loaded.
+pub fn probe_libopus_info() -> Option<(&'static str, &'static str)> {
+    get_opus_symbols().map(|s| (s.version.as_str(), s.loaded_path.as_str()))
 }
 
 /// Runtime dynamic `libopus` 48 kHz 160 kbps CBR CELT stereo encoder (`opus.dll`).
